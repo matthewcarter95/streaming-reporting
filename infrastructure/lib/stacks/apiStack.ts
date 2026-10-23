@@ -61,6 +61,11 @@ export class ApiStack extends cdk.Stack {
     // the underlying tenant URL, so we only need the one issuer here.
     const trustedIssuers = `https://${auth0Domain}/`;
 
+    // Subs allowed to act on behalf of an end-user via the X-Auth0-Sub header
+    // (e.g. the chatbot's M2M client). Used by the authorizer and the
+    // provision-tenant / mcp-tenant Lambdas for trusted-proxy delegation.
+    const trustedProxySubs = (this.node.tryGetContext('trustedProxySubs') as string | undefined) ?? '';
+
     // ── OCI Vault Secrets ──────────────────────────────────────────────────────
     // Static and per-tenant secrets live in OCI Vault (Oracle Cloud). The
     // Lambdas authenticate with OCI Signature v1 using an RSA key; the key PEM
@@ -137,6 +142,7 @@ export class ApiStack extends cdk.Stack {
         TRUSTED_ISSUERS: trustedIssuers,
         AUTH0_AUDIENCE: auth0Audience,
         TENANT_MAPPING_TABLE: tenantMappingTable.tableName,
+        TRUSTED_PROXY_SUBS: trustedProxySubs,
       },
       bundling: {
         // jose and @aws-sdk/client-dynamodb must be bundled; NOT available in the runtime layer
@@ -154,7 +160,13 @@ export class ApiStack extends cdk.Stack {
       {
         authorizerName: 'auth0-multi-issuer',
         responseTypes: [authorizers.HttpLambdaResponseType.SIMPLE],
-        resultsCacheTtl: cdk.Duration.seconds(300),
+        // Caching MUST be off: the authorizer honors trusted-proxy delegation
+        // via the X-Auth0-Sub header, but the cache is keyed on the JWT alone
+        // (identitySource is Authorization only). With caching on, the first
+        // request's tenant set would be replayed for every later request that
+        // reuses the same M2M token — leaking tenants across end-users. TTL 0
+        // disables the cache so each request re-resolves tenants.
+        resultsCacheTtl: cdk.Duration.seconds(0),
         identitySource: ['$request.header.Authorization'],
       },
     );
@@ -215,7 +227,6 @@ export class ApiStack extends cdk.Stack {
 
     const teamsSlug           = (this.node.tryGetContext('teamsSlug')          as string | undefined) ?? '';
     const defaultLocality     = (this.node.tryGetContext('defaultLocality')    as string | undefined) ?? 'us';
-    const trustedProxySubs    = (this.node.tryGetContext('trustedProxySubs')   as string | undefined) ?? '';
 
     const provisionerLogGroup = new logs.LogGroup(this, 'ProvisionerLogGroup', {
       logGroupName: '/aws/lambda/auth0-tenant-provisioner',
@@ -264,6 +275,11 @@ export class ApiStack extends cdk.Stack {
       sortKey:      { name: 'created_at',     type: dynamodb.AttributeType.STRING },
       projectionType: dynamodb.ProjectionType.ALL,
     });
+
+    // The reporting Lambda resolves tenant UUIDs -> slugs (tenant_name) via this
+    // table so Athena queries hit the correct partition.
+    reportingFn.addEnvironment('PROVISIONED_TENANTS_TABLE', tenantTable.tableName);
+    tenantTable.grantReadData(reportingFn);
 
     // Provision Lambda: write status + publish EventBridge event
     provisionFn.addToRolePolicy(new iam.PolicyStatement({

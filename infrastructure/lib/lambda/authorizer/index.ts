@@ -7,6 +7,9 @@ const TRUSTED_ISSUERS = (process.env.TRUSTED_ISSUERS ?? '').split(',').filter(Bo
 const AUDIENCE        = process.env.AUTH0_AUDIENCE ?? 'api://metrics';
 const REQUIRED_SCOPE  = 'view:usage';
 const TABLE_NAME      = process.env.TENANT_MAPPING_TABLE ?? 'dvly-user-tenant-map';
+// Subs allowed to act on behalf of an end-user via the X-Auth0-Sub header
+// (e.g. the chatbot's M2M client). Matches provision-tenant / mcp-tenant.
+const TRUSTED_PROXY_SUBS = (process.env.TRUSTED_PROXY_SUBS ?? '').split(',').map(s => s.trim()).filter(Boolean);
 
 // ── AWS SDK client (re-used across warm invocations) ─────────────────────────
 const dynamo = new DynamoDBClient({ region: process.env.AWS_REGION ?? 'us-east-1' });
@@ -108,26 +111,43 @@ export const handler = async (event: { headers: Record<string, string> }) => {
   const userId = verifiedClaims['sub'] as string;
   const email  = verifiedClaims['email'] as string | undefined;
 
+  // A trusted proxy (e.g. the chatbot's M2M client) may act on behalf of an
+  // end-user, passing their identity via X-Auth0-Sub / X-Auth0-Email. Only
+  // honored when the verified token's own sub is a configured trusted proxy —
+  // an ordinary caller's headers are ignored (matches provision-tenant and
+  // mcp-tenant delegation).
+  const tokenSub    = userId;
+  const headerSub   = event.headers['x-auth0-sub'] ?? event.headers['X-Auth0-Sub'];
+  const headerEmail = event.headers['x-auth0-email'] ?? event.headers['X-Auth0-Email'];
+  const delegated   = !!(headerSub && TRUSTED_PROXY_SUBS.includes(tokenSub));
+  const effUserId = delegated ? headerSub : userId;
+  const effEmail  = delegated
+    ? (headerEmail ?? email)
+    : email;
+  if (delegated) {
+    console.log('[authorizer] trusted proxy', tokenSub, 'acting on behalf of', effUserId);
+  }
+
   let tenantIds: string[];
   try {
-    tenantIds = await getTenantsForUser(userId, email);
+    tenantIds = await getTenantsForUser(effUserId, effEmail);
   } catch (err) {
     console.error('[authorizer] DynamoDB lookup failed:', (err as Error).message);
     return { isAuthorized: false };
   }
 
   if (tenantIds.length === 0) {
-    console.warn('[authorizer] user has no mapped tenants:', userId);
+    console.warn('[authorizer] user has no mapped tenants:', effUserId);
     return { isAuthorized: false };
   }
 
-  console.log('[authorizer] authorized userId:', userId, 'tenants:', tenantIds.join(','));
+  console.log('[authorizer] authorized userId:', effUserId, 'tenants:', tenantIds.join(','));
 
   // HTTP API Lambda authorizer SIMPLE response: context values must be strings
   return {
     isAuthorized: true,
     context: {
-      userId,
+      userId: effUserId,
       tenantIds: tenantIds.join(','), // comma-separated; reports Lambda splits this
     },
   };

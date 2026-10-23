@@ -7,13 +7,16 @@ import {
   type Datum,
   type Row,
 } from '@aws-sdk/client-athena';
+import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
 
 const athena = new AthenaClient({ region: process.env.AWS_REGION ?? 'us-east-1' });
+const dynamo = new DynamoDBClient({ region: process.env.AWS_REGION ?? 'us-east-1' });
 
 const DATABASE   = process.env.ATHENA_DATABASE ?? 'auth0_events';
 const TABLE      = process.env.ATHENA_TABLE ?? 'logs';
 const WORKGROUP  = process.env.ATHENA_WORKGROUP ?? 'auth0-analytics';
 const RESULTS_BUCKET = process.env.S3_RESULTS_BUCKET!;
+const PROVISIONED_TENANTS_TABLE = process.env.PROVISIONED_TENANTS_TABLE ?? 'auth0-provisioned-tenants';
 
 // Only alphanumeric slugs and hyphens/underscores allowed in tenant names
 // (they appear directly in SQL WHERE clauses)
@@ -86,6 +89,31 @@ function resolveTenant(event: LambdaEvent): { tenant: string } | { error: string
     error: `Multiple tenants available; specify ?tenant= (one of: ${allowed.join(', ')})`,
     status: 400,
   };
+}
+
+// ── Athena tenant mapping ─────────────────────────────────────────────────────
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The Athena `logs` table is partitioned by tenant *slug* (tenant_name), but the
+ * DynamoDB tenant mapping identifies tenants by their Auth0 UUID. Translate a
+ * UUID to its slug via the provisioned-tenants table. Values that are already
+ * slugs (or unknown) are returned unchanged.
+ */
+async function resolveAthenaTenant(value: string): Promise<string> {
+  if (!UUID_RE.test(value)) return value;
+  try {
+    const res = await dynamo.send(new GetItemCommand({
+      TableName: PROVISIONED_TENANTS_TABLE,
+      Key: { tenant_id: { S: value } },
+      ProjectionExpression: 'tenant_name',
+    }));
+    return res.Item?.['tenant_name']?.S ?? value;
+  } catch (err) {
+    console.warn('[reports] tenant slug lookup failed:', (err as Error).message);
+    return value;
+  }
 }
 
 // ── Athena helpers ────────────────────────────────────────────────────────────
@@ -219,7 +247,9 @@ export const handler = async (event: LambdaEvent) => {
     return response(tenantResult.status, { error: tenantResult.error });
   }
 
-  const { tenant } = tenantResult;
+  // `tenantResult.tenant` is the Auth0 UUID (used for authorization). The
+  // Athena partitions key on the tenant slug, so translate before querying.
+  const tenant = await resolveAthenaTenant(tenantResult.tenant);
   const days = Math.min(Math.max(parseInt(event.queryStringParameters?.days ?? '30', 10), 1), 365);
   const path = event.rawPath ?? '';
 
