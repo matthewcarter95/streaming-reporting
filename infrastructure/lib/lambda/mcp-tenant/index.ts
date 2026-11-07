@@ -2,16 +2,22 @@ import { decodeJwt, createRemoteJWKSet, jwtVerify } from 'jose';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { ListToolsRequestSchema, CallToolRequestSchema, type CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { HANDLERS, getToolsForScopes } from '@auth0/auth0-mcp-server';
+import { HANDLERS, ServerMode, getToolsForScopes } from '@auth0/auth0-mcp-server';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { DynamoDBClient, GetItemCommand } from '@aws-sdk/client-dynamodb';
 
-// The OCI Vault reader comes from the dvly-oci-secrets Lambda layer and is
-// intentionally not bundled (see externalModules in apiStack.ts). This ESM
+// The OCI Vault reader/writer comes from the dvly-oci-secrets Lambda layer and
+// is intentionally not bundled (see externalModules in apiStack.ts). This ESM
 // bundle gets a real `require` from the esbuild banner.
 interface OciSecretsModule {
   configure(overrides: { privateKeyPem?: string }): void;
   getSecretByName(name: string): Promise<string>;
+  createOrUpdateSecret(args: {
+    name: string;
+    value: string;
+    description?: string;
+    metadata?: Record<string, string>;
+  }): Promise<unknown>;
 }
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const ociSecrets = require('dvly-oci-secrets') as OciSecretsModule;
@@ -36,6 +42,14 @@ const TRUSTED_PROXY_SUBS = (process.env.TRUSTED_PROXY_SUBS ?? '')
 
 // OCI secret name for a tenant's management_client credentials (see provision-tenant).
 const tenantSecretName = (tenantId: string) => `auth0.tenants.${tenantId}`;
+
+// OCI secret name for an Auth0 application's client credentials. OCI allows only
+// [A-Za-z0-9._-] in secret names, so dots are used as separators.
+const appCredentialSecretName = (tenantId: string, clientId: string) =>
+  `auth0.apps.${tenantId}.${clientId}`;
+
+// OCI freeform tag values reject characters that can appear in Auth0 subs/app names.
+const ociTagValue = (value: string) => value.replace(/[^\w\s.:/=+\-@.]/g, '-');
 
 // Fetch the OCI signing key from SSM once per container and configure the layer.
 let _ociReady: Promise<void> | null = null;
@@ -90,9 +104,73 @@ const ELEVATED_SCOPES = [
 // Tools that write to local disk / are meaningless outside a local CLI context.
 const LOCAL_ONLY_DENYLIST = new Set(['auth0_save_credentials_to_file']);
 
-const AVAILABLE_TOOLS = getToolsForScopes(ELEVATED_SCOPES).filter(
+type McpTool = ReturnType<typeof getToolsForScopes>[number];
+
+const BUILTIN_TOOLS = getToolsForScopes(ELEVATED_SCOPES).filter(
   (tool) => !tool._meta?.localOnly && !LOCAL_ONLY_DENYLIST.has(tool.name),
 );
+
+// Credentials are stored in OCI Vault instead of the MCP caller's filesystem.
+// The hosted server runs in Lambda, so the upstream local-file tool cannot work.
+const CUSTOM_TOOLS: McpTool[] = [
+  {
+    name: 'dvly_store_app_credentials',
+    description:
+      'Fetch an Auth0 application client secret from the Management API and store it in OCI Vault ' +
+      'for this tenant. Use this after creating an application outside MCP, or to retry storage ' +
+      'if automatic storage failed. Returns only the secret name, never the secret itself.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        client_id: {
+          type: 'string',
+          description: 'Client ID of the Auth0 application whose credentials should be stored',
+        },
+      },
+      required: ['client_id'],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Store App Credentials in OCI',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'dvly_get_app_credentials',
+    description:
+      'Retrieve an Auth0 application client secret from OCI Vault so the coding agent can ' +
+      'configure the application to obtain tokens. The secret is returned in the tool result; ' +
+      'never echo it into chat, logs, source control, or generated documentation. Set ' +
+      'include_secret=false to verify storage without exposing the secret.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        client_id: {
+          type: 'string',
+          description: 'Client ID of the Auth0 application whose credentials should be retrieved',
+        },
+        include_secret: {
+          type: 'boolean',
+          description: 'Return the client secret. Defaults to true. Set false to inspect metadata only.',
+        },
+      },
+      required: ['client_id'],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Get App Credentials from OCI',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+];
+
+const AVAILABLE_TOOLS = [...BUILTIN_TOOLS, ...CUSTOM_TOOLS];
 
 interface ManagementClientSecret {
   client_id: string;
@@ -169,11 +247,273 @@ async function getManagementToken(tenantId: string, mc: ManagementClientSecret):
   return access_token;
 }
 
-function buildServer(managementToken: string, domain: string): Server {
+
+interface ToolResultContent {
+  type: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+interface ToolResult {
+  content: ToolResultContent[];
+  isError: boolean;
+}
+
+interface ToolContext {
+  tenantId: string;
+  domain: string;
+  managementToken: string;
+  effectiveSub?: string;
+}
+
+interface Auth0ClientDetails {
+  client_id?: string;
+  client_secret?: string;
+  name?: string;
+  app_type?: string;
+  token_endpoint_auth_method?: string;
+  client_authentication_methods?: unknown;
+  [key: string]: unknown;
+}
+
+type CredentialStorageResult =
+  | {
+      status: 'stored';
+      provider: 'oci-vault';
+      secret_name: string;
+      retrieval_tool: 'dvly_get_app_credentials';
+      token_endpoint: string;
+    }
+  | { status: 'skipped'; reason: string }
+  | { status: 'error'; error: string; retry_tool: 'dvly_store_app_credentials' };
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function jsonToolResult(value: unknown, isError = false): ToolResult {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    isError,
+  };
+}
+
+function parseToolResultJson(result: ToolResult): Record<string, unknown> | undefined {
+  const text = result.content.find((item) => item.type === 'text' && typeof item.text === 'string')?.text;
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function replaceToolResultJson(result: ToolResult, value: Record<string, unknown>): ToolResult {
+  return {
+    ...result,
+    content: [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+  };
+}
+
+async function fetchAuth0Client(
+  domain: string,
+  managementToken: string,
+  clientId: string,
+): Promise<Auth0ClientDetails> {
+  const url = `https://${domain}/api/v2/clients/${encodeURIComponent(clientId)}`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${managementToken}` },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Auth0 client lookup failed (${res.status}): ${text.slice(0, 300)}`);
+  }
+  return JSON.parse(text) as Auth0ClientDetails;
+}
+
+async function storeAppCredentials(
+  ctx: ToolContext,
+  clientId: string,
+): Promise<CredentialStorageResult> {
+  const app = await fetchAuth0Client(ctx.domain, ctx.managementToken, clientId);
+  if (!app.client_secret) {
+    return {
+      status: 'skipped',
+      reason:
+        'Auth0 returned no client secret. Public clients and private_key_jwt applications ' +
+        'do not have a client secret; no credential was stored.',
+    };
+  }
+
+  const secretName = appCredentialSecretName(ctx.tenantId, clientId);
+  const tokenEndpoint = `https://${ctx.domain}/oauth/token`;
+  const appName = typeof app.name === 'string' ? app.name : clientId;
+
+  await initOci();
+  await ociSecrets.createOrUpdateSecret({
+    name: secretName,
+    description: `Auth0 application credentials for ${appName.slice(0, 120)} in tenant ${ctx.tenantId}`.slice(0, 400),
+    value: JSON.stringify({
+      client_id: clientId,
+      client_secret: app.client_secret,
+      domain: ctx.domain,
+      token_endpoint: tokenEndpoint,
+      auth0_tenant_id: ctx.tenantId,
+      app_name: appName,
+      app_type: app.app_type,
+      token_endpoint_auth_method: app.token_endpoint_auth_method,
+      client_authentication_methods: app.client_authentication_methods,
+      created_at: new Date().toISOString(),
+      created_by_sub: ctx.effectiveSub,
+    }),
+    metadata: {
+      'auth0-tenant-id': ociTagValue(ctx.tenantId),
+      'auth0-client-id': ociTagValue(clientId),
+      'source': 'auth0-tenant-mcp',
+    },
+  });
+
+  console.log('[mcp] stored app credentials in OCI', JSON.stringify({
+    tenantId: ctx.tenantId,
+    clientId,
+    secretName,
+    createdBy: ctx.effectiveSub,
+  }));
+
+  return {
+    status: 'stored',
+    provider: 'oci-vault',
+    secret_name: secretName,
+    retrieval_tool: 'dvly_get_app_credentials',
+    token_endpoint: tokenEndpoint,
+  };
+}
+
+async function handleStoreAppCredentials(
+  ctx: ToolContext,
+  args: Record<string, unknown>,
+): Promise<ToolResult> {
+  const clientId = typeof args.client_id === 'string' ? args.client_id.trim() : '';
+  if (!clientId) return jsonToolResult({ error: 'client_id is required' }, true);
+
+  try {
+    return jsonToolResult(await storeAppCredentials(ctx, clientId));
+  } catch (err) {
+    return jsonToolResult({
+      error: `Failed to store credentials: ${errorText(err)}`,
+      retry_tool: 'dvly_store_app_credentials',
+    }, true);
+  }
+}
+
+async function handleGetAppCredentials(
+  ctx: ToolContext,
+  args: Record<string, unknown>,
+): Promise<ToolResult> {
+  const clientId = typeof args.client_id === 'string' ? args.client_id.trim() : '';
+  if (!clientId) return jsonToolResult({ error: 'client_id is required' }, true);
+
+  const includeSecret = args.include_secret !== false;
+  const secretName = appCredentialSecretName(ctx.tenantId, clientId);
+
+  try {
+    await initOci();
+    const raw = await ociSecrets.getSecretByName(secretName);
+    const stored = JSON.parse(raw) as Record<string, unknown>;
+
+    if (stored.auth0_tenant_id && stored.auth0_tenant_id !== ctx.tenantId) {
+      return jsonToolResult({
+        error: 'Stored credentials do not belong to this tenant',
+        secret_name: secretName,
+      }, true);
+    }
+    if (stored.client_id !== clientId) {
+      return jsonToolResult({
+        error: 'Stored credentials do not match the requested client_id',
+        secret_name: secretName,
+      }, true);
+    }
+
+    console.log('[mcp] retrieved app credentials from OCI', JSON.stringify({
+      tenantId: ctx.tenantId,
+      clientId,
+      secretName,
+      requestedBy: ctx.effectiveSub,
+      includeSecret,
+    }));
+
+    const credentials: Record<string, unknown> = {
+      client_id: stored.client_id,
+      domain: stored.domain,
+      token_endpoint: stored.token_endpoint,
+      app_name: stored.app_name,
+      app_type: stored.app_type,
+      token_endpoint_auth_method: stored.token_endpoint_auth_method,
+      source: 'oci-vault',
+      secret_name: secretName,
+      has_client_secret: typeof stored.client_secret === 'string' && stored.client_secret.length > 0,
+    };
+    if (includeSecret) credentials.client_secret = stored.client_secret;
+    return jsonToolResult(credentials);
+  } catch (err) {
+    return jsonToolResult({
+      error: `No stored credentials found for client ${clientId} in this tenant`,
+      secret_name: secretName,
+      hint: 'Create the application through this MCP server, or call dvly_store_app_credentials.',
+      detail: errorText(err),
+    }, true);
+  }
+}
+
+async function handleCreateApplication(
+  ctx: ToolContext,
+  request: { token: string; parameters: Record<string, unknown> },
+  config: { domain: string | undefined; mode?: ServerMode },
+): Promise<ToolResult> {
+  const handler = HANDLERS['auth0_create_application'];
+  if (!handler) {
+    return jsonToolResult({ error: 'auth0_create_application is not available' }, true);
+  }
+
+  const result = await handler(request, config) as ToolResult;
+  if (result.isError) return result;
+
+  const payload = parseToolResultJson(result);
+  const clientId = typeof payload?.client_id === 'string' ? payload.client_id : undefined;
+  if (!payload || !clientId) return result;
+
+  let storage: CredentialStorageResult;
+  try {
+    storage = await storeAppCredentials(ctx, clientId);
+  } catch (err) {
+    console.error('[mcp] failed to store app credentials in OCI', JSON.stringify({
+      tenantId: ctx.tenantId,
+      clientId,
+      error: errorText(err),
+    }));
+    storage = {
+      status: 'error',
+      error: errorText(err),
+      retry_tool: 'dvly_store_app_credentials',
+    };
+  }
+
+  return replaceToolResultJson(result, {
+    ...payload,
+    credentials_storage: storage,
+  });
+}
+
+function buildServer(ctx: ToolContext): Server {
   const server = new Server(
     { name: 'auth0-tenant-mcp', version: '1.0.0' },
     { capabilities: { tools: {} } },
   );
+
+  const config = { domain: ctx.domain, mode: ServerMode.StreamableHttp };
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const sanitized = AVAILABLE_TOOLS.map(({ _meta, ...rest }) => rest);
@@ -187,14 +527,34 @@ function buildServer(managementToken: string, domain: string): Server {
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const toolName = request.params.name;
     const tool = AVAILABLE_TOOLS.find((t) => t.name === toolName);
-    const handler = HANDLERS[toolName];
-    if (!tool || !handler) {
+    if (!tool) {
       throw new Error(`Unknown or restricted tool: ${toolName}`);
     }
-    const result = await handler(
-      { token: managementToken, parameters: request.params.arguments ?? {} },
-      { domain },
-    );
+
+    const args = request.params.arguments ?? {};
+    let result: ToolResult;
+
+    if (toolName === 'dvly_store_app_credentials') {
+      result = await handleStoreAppCredentials(ctx, args);
+    } else if (toolName === 'dvly_get_app_credentials') {
+      result = await handleGetAppCredentials(ctx, args);
+    } else if (toolName === 'auth0_create_application') {
+      result = await handleCreateApplication(
+        ctx,
+        { token: ctx.managementToken, parameters: args },
+        config,
+      );
+    } else {
+      const handler = HANDLERS[toolName];
+      if (!handler) {
+        throw new Error(`Unknown or restricted tool: ${toolName}`);
+      }
+      result = await handler(
+        { token: ctx.managementToken, parameters: args },
+        config,
+      ) as ToolResult;
+    }
+
     return result as unknown as CallToolResult;
   });
 
@@ -288,6 +648,7 @@ export const handler = async (event: ApiGatewayV2Event) => {
   // shared trusted-issuer list; anything else is treated as third-party and
   // verified against the target tenant's own Auth0 domain.
   const isFirstParty = !!claims.iss && TRUSTED_ISSUERS.includes(claims.iss);
+  let effectiveSub: string | undefined;
   if (isFirstParty) {
     try {
       await jwtVerify(bearerToken, getJwks(claims.iss!), { issuer: claims.iss });
@@ -305,7 +666,7 @@ export const handler = async (event: ApiGatewayV2Event) => {
     // ignored (see TRUSTED_PROXY_SUBS above).
     const headerSub = headers['x-auth0-sub'] ?? headers['X-Auth0-Sub'];
     const delegated = !!(headerSub && claims.sub && TRUSTED_PROXY_SUBS.includes(claims.sub));
-    const effectiveSub = delegated ? headerSub : claims.sub;
+    effectiveSub = delegated ? headerSub : claims.sub;
     if (delegated) {
       console.log(`[mcp] trusted proxy ${claims.sub} acting on behalf of ${effectiveSub}`);
     }
@@ -361,6 +722,7 @@ export const handler = async (event: ApiGatewayV2Event) => {
         body: JSON.stringify({ error: 'Not authorized for this tenant' }),
       };
     }
+    effectiveSub = identity;
   }
 
   let managementClient: ManagementClientSecret;
@@ -373,7 +735,12 @@ export const handler = async (event: ApiGatewayV2Event) => {
     return { statusCode: 502, body: JSON.stringify({ error: 'Failed to reach Auth0 Management API' }) };
   }
 
-  const server = buildServer(managementToken, managementClient.domain);
+  const server = buildServer({
+    tenantId,
+    domain: managementClient.domain,
+    managementToken,
+    effectiveSub,
+  });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
