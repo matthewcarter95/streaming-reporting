@@ -52,8 +52,8 @@ const eventBridgeClient = new EventBridgeClient({ region: EVENTBRIDGE_AWS_REGION
 const MCP_RESOURCE_BASE_URL = process.env.MCP_RESOURCE_BASE_URL ?? '';
 
 // Third-party MCP clients registered via CIMD (Client Identity Metadata Document).
-// Each URL is imported into the tenant as a dynamic client so the respective agent
-// can initiate the OAuth authorization-code flow without manual app registration.
+// All supported agent URLs are defined here so any can be registered on demand —
+// either at provisioning time (for the user's chosen agent) or later via MCP tools.
 //
 // Claude Desktop / Claude Code — Anthropic's official MCP OAuth CIMD
 const CLAUDE_CIMD_URL   = process.env.CLAUDE_CIMD_URL   ?? 'https://claude.ai/oauth/claude-code-client-metadata';
@@ -63,6 +63,15 @@ const VSCODE_CIMD_URL   = process.env.VSCODE_CIMD_URL   ?? 'https://vscode.dev/o
 const COPILOT_CIMD_URL  = process.env.COPILOT_CIMD_URL  ?? 'https://github.com/copilot/cli/client-metadata.json';
 // Zed editor
 const ZED_CIMD_URL      = process.env.ZED_CIMD_URL      ?? 'https://zed.dev/oauth/client-metadata.json';
+
+// Map from the agent slug the chat collects (provision prompt) to its CIMD URL.
+// 'unknown' and undefined both fall through to Claude as the default.
+const AGENT_CIMD_MAP: Record<string, string> = {
+  claude:  CLAUDE_CIMD_URL,
+  vscode:  VSCODE_CIMD_URL,
+  copilot: COPILOT_CIMD_URL,
+  zed:     ZED_CIMD_URL,
+};
 // Enterprise OIDC connector: federate the tenant to our own ciam tenant using a
 // shared OIDC app registered in ciam (client_id + OCI-stored client_secret).
 const CIAM_OIDC_DISCOVERY_URL        = process.env.CIAM_OIDC_DISCOVERY_URL ?? 'https://ciam.dvlysolutions.com/.well-known/openid-configuration';
@@ -97,6 +106,47 @@ function initOci(): Promise<void> {
   return _ociReady;
 }
 
+// ── Rate-limit helpers ─────────────────────────────────────────────────────
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+// Execute an array of async tasks one at a time, with an optional delay between
+// each. Used to spread Management API calls that would otherwise burst in parallel
+// and hit the per-tenant rate limit (429).
+async function sequential<T>(
+  tasks: Array<() => Promise<T>>,
+  delayMs = 0,
+): Promise<T[]> {
+  const results: T[] = [];
+  for (let i = 0; i < tasks.length; i++) {
+    if (i > 0 && delayMs > 0) await sleep(delayMs);
+    results.push(await tasks[i]());
+  }
+  return results;
+}
+
+// Retry a single async call up to maxAttempts times on HTTP 429 (or when the
+// thrown error message contains "429" / "rate limit"), using exponential backoff.
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 4,
+  baseDelayMs = 2000,
+): Promise<T> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = (err as Error).message ?? '';
+      const isRateLimit = /429|rate.?limit|too many requests/i.test(msg);
+      if (!isRateLimit || attempt === maxAttempts) throw err;
+      const delay = baseDelayMs * Math.pow(2, attempt - 1);
+      console.warn(`Rate limit hit (attempt ${attempt}/${maxAttempts}), retrying in ${delay}ms…`);
+      await sleep(delay);
+    }
+  }
+  throw new Error('withRetry: exhausted (should be unreachable)');
+}
+
+
 const PORTAL_APP_NAME = 'd-tenant-portal-app';
 const PORTAL_NAME     = 'd-tenant-portal';
 const PORTAL_SLUG     = 'd-tenant-portal';
@@ -111,8 +161,13 @@ interface ManagementClientSecret {
 }
 
 interface EventBridgeDetail {
-  tenant_id: string;
-  domain:    string;
+  tenant_id:   string;
+  domain:      string;
+  enable_idv?: boolean;
+  // Slug of the coding agent the user selected during provisioning prompts.
+  // Determines which single CIMD client is registered at provision time.
+  // Additional agents can be registered later via MCP tools.
+  agent?:      string;
 }
 
 // Cached across warm invocations — this tenant's secret never changes mid-flight
@@ -231,11 +286,22 @@ const axios = require('axios');
 
 exports.onExecutePostLogin = async (event, api) => {
   const inquiryId = event.user.app_metadata.personaInquiryId;
+
+  // No existing inquiry — user has not been verified yet. Redirect to IDV flow.
   if (!inquiryId) {
-    console.log('No personaInquiryId on user; skipping Persona lookup.');
+    const idvUrl = event.secrets.IDV_REDIRECT_URL;
+    if (idvUrl) {
+      api.redirect.sendUserTo(idvUrl, {
+        query: { state: event.transaction.state }
+      });
+    } else {
+      api.access.deny('identity_verification_required',
+        'Identity verification is required to access this application.');
+    }
     return;
   }
 
+  // Inquiry exists — look it up and sync the results to app_metadata.
   const domain = event.secrets.PERSONA_DOMAIN;
   const expectedTemplateId = event.secrets.PERSONA_INQUIRY_TEMPLATE_ID;
 
@@ -261,6 +327,8 @@ exports.onExecutePostLogin = async (event, api) => {
       'Inquiry template mismatch. expected=' + expectedTemplateId + ' actual=' + actualTemplateId
     );
     api.user.setAppMetadata('PersonaInquiryTemplateMismatch', true);
+    api.access.deny('identity_verification_template_mismatch',
+      'Identity verification completed with an unexpected template.');
     return;
   }
 
@@ -703,11 +771,16 @@ async function registerCimdClient(domain: string, accessToken: string, cimdUrl: 
   return body.client_id;
 }
 
-// Register all supported third-party MCP clients (Claude, VS Code, GitHub Copilot CLI, Zed).
-// Returns the client_ids in the same order: [claude, vscode, copilot, zed].
-async function registerAllCimdClients(domain: string, accessToken: string): Promise<string[]> {
-  const urls = [CLAUDE_CIMD_URL, VSCODE_CIMD_URL, COPILOT_CIMD_URL, ZED_CIMD_URL];
-  return Promise.all(urls.map((url) => registerCimdClient(domain, accessToken, url)));
+// Register the single CIMD client chosen by the user during provisioning.
+// Falls back to Claude if the agent slug is unknown or not provided.
+// All other CIMD URLs are available for on-demand registration via MCP tools.
+async function registerSelectedCimdClient(
+  domain: string, accessToken: string, agentSlug: string | undefined,
+): Promise<string> {
+  const slug = (agentSlug ?? 'claude').toLowerCase();
+  const cimdUrl = AGENT_CIMD_MAP[slug] ?? CLAUDE_CIMD_URL;
+  console.log(`Registering CIMD client for agent "${slug}": ${cimdUrl}`);
+  return withRetry(() => registerCimdClient(domain, accessToken, cimdUrl));
 }
 
 // Create (or reconcile) the resource server representing this tenant's MCP
@@ -792,11 +865,11 @@ async function ensureCimdClientGrant(
   }
 }
 
-// Grant every registered CIMD client access to the MCP resource server.
-async function ensureAllCimdClientGrants(
-  domain: string, accessToken: string, clientIds: string[], audience: string,
+// Grant a single CIMD client access to the MCP resource server with retry on 429.
+async function ensureSelectedCimdClientGrant(
+  domain: string, accessToken: string, clientId: string, audience: string,
 ): Promise<void> {
-  await Promise.all(clientIds.map((id) => ensureCimdClientGrant(domain, accessToken, id, audience)));
+  await withRetry(() => ensureCimdClientGrant(domain, accessToken, clientId, audience));
 }
 
 // Promote the tenant's database connections to domain level. Third-party
@@ -942,53 +1015,63 @@ async function markTenantStatus(
 }
 
 export const handler = async (event: { detail: EventBridgeDetail }) => {
-  const { tenant_id: tenantId, domain } = event.detail;
-  console.log(`Configuring tenant ${tenantId} (${domain})`);
+  const { tenant_id: tenantId, domain, enable_idv: enableIdv = false, agent: agentSlug } = event.detail;
+  console.log(`Configuring tenant ${tenantId} (${domain}) agent=${agentSlug ?? 'claude(default)'} idv=${enableIdv}`);
 
   try {
     const mc = await getManagementClient(tenantId);
     const accessToken = await getAccessToken(mc.domain, mc.client_id, mc.client_secret);
 
-    // Must run before createPasskeyOtpConnection — Auth0 rejects email-OTP verification
-    // on a connection unless the tenant already has Identifier First enabled.
+    // ── Group 1: core login UX ────────────────────────────────────────────
+    // Must run before createPasskeyOtpConnection — Auth0 rejects email-OTP
+    // verification on a connection unless Identifier First is already enabled.
     await updatePromptSettings(mc.domain, accessToken);
-
-    // ── IVR / Persona identity-verification actions ──────────────────────────
-    // Commented out: Persona inquiry-lookup and account-sync post-login actions
-    // are only provisioned when the customer has explicitly requested identity
-    // verification (IVR) as part of their service agreement. Enable by passing
-    // identityVerificationEnabled: true in the EventBridge detail payload and
-    // un-commenting the block below.
-    //
-    // const personaApiKey = await getPersonaApiKey();
-    // await createPersonaActionsAndBind(mc.domain, accessToken, personaApiKey);
-
+    await sleep(500);
     const passkeyConnectionId = await createPasskeyOtpConnection(mc.domain, accessToken);
+    await sleep(500);
     await createLogStream(mc.domain, accessToken);
 
-    // Third-party MCP access: enable CIMD, register clients (Claude, VS Code,
-    // GitHub Copilot CLI, Zed), create the tenant's MCP resource server, and
-    // grant each client access to it. Core to the MCP feature; failure marks
-    // the tenant failed.
+    // ── Group 2: IVR / Persona identity-verification actions ─────────────
+    // Only provisioned when the customer explicitly opted in to IDV (enable_idv=true).
+    // Each verification incurs a per-verification fee per the rate card in the MSA.
+    if (enableIdv) {
+      await sleep(1000);
+      const personaApiKey = await getPersonaApiKey();
+      await createPersonaActionsAndBind(mc.domain, accessToken, personaApiKey);
+      console.log('IDV actions bound');
+    }
+
+    // ── Group 3: MCP / CIMD setup ─────────────────────────────────────────
+    // Enable CIMD tenant settings, promote connections, register all four CIMD
+    // clients (sequentially, 1 s apart), create the MCP resource server, and
+    // grant each client — all with retry-on-429 and inter-call pacing.
     if (!MCP_RESOURCE_BASE_URL) {
       throw new Error('MCP_RESOURCE_BASE_URL is not configured');
     }
     const mcpResourceIdentifier = `${MCP_RESOURCE_BASE_URL}/mcp/${tenantId}`;
-    await enableCimdSupport(mc.domain, accessToken);
-    // Domain-level connections are a prerequisite for third-party login, so
-    // promote the database connection(s) as well as the enterprise connector
-    // (promoted inside ensureCiamEnterpriseConnection).
-    await promoteDatabaseConnectionsToDomain(mc.domain, accessToken);
-    const cimdClientIds = await registerAllCimdClients(mc.domain, accessToken);
-    await ensureMcpResourceServer(mc.domain, accessToken, mcpResourceIdentifier);
-    await ensureAllCimdClientGrants(mc.domain, accessToken, cimdClientIds, mcpResourceIdentifier);
-    console.log(`MCP configured: clients=[${cimdClientIds.join(',')}] resource=${mcpResourceIdentifier}`);
+
+    await sleep(1000);
+    await withRetry(() => enableCimdSupport(mc.domain, accessToken));
+    await sleep(500);
+    // Domain-level connections are a prerequisite for third-party (CIMD) login.
+    await withRetry(() => promoteDatabaseConnectionsToDomain(mc.domain, accessToken));
+    await sleep(1000);
+
+    // Sequential registration — 1 s between each to avoid 429 bursts.
+    const cimdClientId = await registerSelectedCimdClient(mc.domain, accessToken, agentSlug);
+    await sleep(1000);
+
+    await withRetry(() => ensureMcpResourceServer(mc.domain, accessToken, mcpResourceIdentifier));
+    await sleep(500);
+
+    // Grant the selected client access to the MCP resource server.
+    await ensureSelectedCimdClientGrant(mc.domain, accessToken, cimdClientId, mcpResourceIdentifier);
+    console.log(`MCP configured: agent=${agentSlug ?? 'claude(default)'} client_id=${cimdClientId} resource=${mcpResourceIdentifier}`);
 
     let warning: string | undefined;
 
-    // AWS-side wiring for the log stream we just created: associate the partner
-    // event bus and route its events into the analytics lake. Non-fatal so an
-    // EventBridge hiccup doesn't mark an otherwise-configured tenant failed.
+    // ── Group 4: AWS-side EventBridge wiring (non-fatal) ─────────────────
+    await sleep(500);
     try {
       await wireEventBridgeBus(mc.tenant_name, mc.domain);
     } catch (busErr) {
@@ -997,7 +1080,7 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
       warning = `Event bus wiring failed: ${msg}`;
     }
 
-    // ── Universal Portal provisioning ────────────────────────────────────────
+    // ── Universal Portal provisioning ─────────────────────────────────────
     // Commented out: the Portals API is not yet GA. Re-enable once Auth0
     // promotes it to general availability.
     //
@@ -1009,20 +1092,23 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     //   warning = `Portal setup failed: ${msg}`;
     // }
 
-    // Enterprise OIDC connector to ciam (optional until creds are configured).
+    // ── Group 5: Enterprise OIDC connector (optional) ─────────────────────
     if (CIAM_OIDC_CLIENT_ID && CIAM_OIDC_CLIENT_SECRET_OCID) {
+      await sleep(1000);
       try {
-        // Home Realm Discovery: route the tenant owner's email domain straight
-        // to the dvly-solutions (ciam) IdP.
         const emailDomain = mc.created_by_email?.includes('@')
           ? mc.created_by_email.split('@')[1]?.toLowerCase()
           : undefined;
         const ciamClientSecret = await getCiamOidcClientSecret();
-        await ensureCiamEnterpriseConnection(mc.domain, accessToken, CIAM_OIDC_CLIENT_ID, ciamClientSecret, emailDomain);
+        await withRetry(() =>
+          ensureCiamEnterpriseConnection(mc.domain, accessToken, CIAM_OIDC_CLIENT_ID, ciamClientSecret, emailDomain),
+        );
       } catch (ciamErr) {
         const msg = (ciamErr as Error).message;
         console.error('Enterprise OIDC connector failed (non-fatal):', msg);
-        warning = warning ? `${warning}; Enterprise OIDC connector failed: ${msg}` : `Enterprise OIDC connector failed: ${msg}`;
+        warning = warning
+          ? `${warning}; Enterprise OIDC connector failed: ${msg}`
+          : `Enterprise OIDC connector failed: ${msg}`;
       }
     } else {
       console.warn('Enterprise OIDC connector skipped: CIAM_OIDC_CLIENT_ID / CIAM_OIDC_CLIENT_SECRET_OCID not configured');
