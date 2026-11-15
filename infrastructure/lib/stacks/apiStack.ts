@@ -48,8 +48,13 @@ export class ApiStack extends cdk.Stack {
     const mcpHostedZoneName  = (this.node.tryGetContext('mcpHostedZoneName')  as string | undefined) ?? 'dvlysolutions.com';
     const mcpBaseUrl         = `https://${mcpDomainName}`;
 
-    // Third-party MCP client (Claude) is registered by importing its CIMD URL.
-    const claudeCimdUrl      = (this.node.tryGetContext('claudeCimdUrl') as string | undefined) ?? 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+    // Third-party MCP clients registered via CIMD. Each URL is imported into
+    // every new tenant so the respective agent can initiate OAuth without manual
+    // app registration. Override per-deployment via CDK context if needed.
+    const claudeCimdUrl     = (this.node.tryGetContext('claudeCimdUrl')    as string | undefined) ?? 'https://claude.ai/oauth/claude-code-client-metadata';
+    const vscodeCimdUrl     = (this.node.tryGetContext('vscodeCimdUrl')    as string | undefined) ?? 'https://vscode.dev/oauth/client-metadata.json';
+    const copilotCimdUrl    = (this.node.tryGetContext('copilotCimdUrl')   as string | undefined) ?? 'https://github.com/copilot/cli/client-metadata.json';
+    const zedCimdUrl        = (this.node.tryGetContext('zedCimdUrl')       as string | undefined) ?? 'https://zed.dev/oauth/client-metadata.json';
 
     // Enterprise OIDC connector: the tenant federates to our own ciam tenant.
     const ciamOidcDiscoveryUrl    = (this.node.tryGetContext('ciamOidcDiscoveryUrl')    as string | undefined) ?? 'https://ciam.dvlysolutions.com/.well-known/openid-configuration';
@@ -349,6 +354,9 @@ export class ApiStack extends cdk.Stack {
         // MCP / third-party federation config (see configure-tenant/index.ts).
         MCP_RESOURCE_BASE_URL:         mcpBaseUrl,
         CLAUDE_CIMD_URL:               claudeCimdUrl,
+        VSCODE_CIMD_URL:               vscodeCimdUrl,
+        COPILOT_CIMD_URL:              copilotCimdUrl,
+        ZED_CIMD_URL:                  zedCimdUrl,
         CIAM_OIDC_DISCOVERY_URL:       ciamOidcDiscoveryUrl,
         CIAM_OIDC_CLIENT_ID:           ciamOidcClientId,
         CIAM_OIDC_CLIENT_SECRET_OCID:  ciamOidcClientSecretOcid,
@@ -476,11 +484,15 @@ export class ApiStack extends cdk.Stack {
       authorizer: lambdaAuthorizer,
     });
 
+    // No Lambda authorizer on POST /tenants: the authorizer's tenant-mapping
+    // check requires the user to already own a tenant, which blocks first-time
+    // provisioning. The provision-tenant Lambda performs its own full JWT
+    // verification (jwtVerify against TRUSTED_ISSUERS) and trusted-proxy
+    // delegation checks, so the authorizer is redundant here.
     httpApi.addRoutes({
       path: '/tenants',
       methods: [apigatewayv2.HttpMethod.POST],
       integration: new integrations.HttpLambdaIntegration('TenantProvisionerIntegration', provisionFn),
-      authorizer: lambdaAuthorizer,
     });
 
     httpApi.addRoutes({

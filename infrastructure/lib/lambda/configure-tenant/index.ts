@@ -50,8 +50,19 @@ const eventBridgeClient = new EventBridgeClient({ region: EVENTBRIDGE_AWS_REGION
 // `${MCP_RESOURCE_BASE_URL}/mcp/${tenantId}` and MUST match the URL the
 // mcp-tenant Lambda validates as `aud` (see apiStack.ts).
 const MCP_RESOURCE_BASE_URL = process.env.MCP_RESOURCE_BASE_URL ?? '';
-// The third-party MCP client (Claude) is registered by importing its CIMD.
-const CLAUDE_CIMD_URL = process.env.CLAUDE_CIMD_URL ?? 'https://claude.ai/oauth/mcp-oauth-client-metadata';
+
+// Third-party MCP clients registered via CIMD (Client Identity Metadata Document).
+// Each URL is imported into the tenant as a dynamic client so the respective agent
+// can initiate the OAuth authorization-code flow without manual app registration.
+//
+// Claude Desktop / Claude Code — Anthropic's official MCP OAuth CIMD
+const CLAUDE_CIMD_URL   = process.env.CLAUDE_CIMD_URL   ?? 'https://claude.ai/oauth/claude-code-client-metadata';
+// VS Code GitHub Copilot extension
+const VSCODE_CIMD_URL   = process.env.VSCODE_CIMD_URL   ?? 'https://vscode.dev/oauth/client-metadata.json';
+// GitHub Copilot CLI
+const COPILOT_CIMD_URL  = process.env.COPILOT_CIMD_URL  ?? 'https://github.com/copilot/cli/client-metadata.json';
+// Zed editor
+const ZED_CIMD_URL      = process.env.ZED_CIMD_URL      ?? 'https://zed.dev/oauth/client-metadata.json';
 // Enterprise OIDC connector: federate the tenant to our own ciam tenant using a
 // shared OIDC app registered in ciam (client_id + OCI-stored client_secret).
 const CIAM_OIDC_DISCOVERY_URL        = process.env.CIAM_OIDC_DISCOVERY_URL ?? 'https://ciam.dvlysolutions.com/.well-known/openid-configuration';
@@ -674,22 +685,29 @@ async function enableCimdSupport(domain: string, accessToken: string): Promise<v
   }
 }
 
-// Register (idempotent upsert) the third-party MCP client by importing its CIMD.
+// Register (idempotent upsert) a single third-party MCP client by importing its CIMD URL.
 // Returns the client_id Auth0 assigned to the CIMD client.
-async function registerClaudeCimdClient(domain: string, accessToken: string): Promise<string> {
+async function registerCimdClient(domain: string, accessToken: string, cimdUrl: string): Promise<string> {
   const res = await fetch(`https://${domain}/api/v2/clients/cimd/register`, {
     method: 'POST',
     headers: mgmtHeaders(accessToken),
-    body: JSON.stringify({ external_client_id: CLAUDE_CIMD_URL }),
+    body: JSON.stringify({ external_client_id: cimdUrl }),
   });
   if (!res.ok) {
-    throw new Error(`Register CIMD client failed ${res.status}: ${await res.text()}`);
+    throw new Error(`Register CIMD client (${cimdUrl}) failed ${res.status}: ${await res.text()}`);
   }
   const body = await res.json() as { client_id: string };
   if (!body.client_id) {
-    throw new Error('Register CIMD client returned no client_id');
+    throw new Error(`Register CIMD client (${cimdUrl}) returned no client_id`);
   }
   return body.client_id;
+}
+
+// Register all supported third-party MCP clients (Claude, VS Code, GitHub Copilot CLI, Zed).
+// Returns the client_ids in the same order: [claude, vscode, copilot, zed].
+async function registerAllCimdClients(domain: string, accessToken: string): Promise<string[]> {
+  const urls = [CLAUDE_CIMD_URL, VSCODE_CIMD_URL, COPILOT_CIMD_URL, ZED_CIMD_URL];
+  return Promise.all(urls.map((url) => registerCimdClient(domain, accessToken, url)));
 }
 
 // Create (or reconcile) the resource server representing this tenant's MCP
@@ -738,8 +756,8 @@ async function ensureMcpResourceServer(domain: string, accessToken: string, iden
   }
 }
 
-// Grant the CIMD client access to the MCP resource server with the MCP scopes.
-async function ensureClaudeClientGrant(
+// Grant one CIMD client access to the MCP resource server with the MCP scopes.
+async function ensureCimdClientGrant(
   domain: string, accessToken: string, clientId: string, audience: string,
 ): Promise<void> {
   const scope = MCP_SCOPES.map(s => s.value);
@@ -772,6 +790,13 @@ async function ensureClaudeClientGrant(
   if (!createRes.ok) {
     throw new Error(`Create client grant failed ${createRes.status}: ${await createRes.text()}`);
   }
+}
+
+// Grant every registered CIMD client access to the MCP resource server.
+async function ensureAllCimdClientGrants(
+  domain: string, accessToken: string, clientIds: string[], audience: string,
+): Promise<void> {
+  await Promise.all(clientIds.map((id) => ensureCimdClientGrant(domain, accessToken, id, audience)));
 }
 
 // Promote the tenant's database connections to domain level. Third-party
@@ -923,19 +948,28 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
   try {
     const mc = await getManagementClient(tenantId);
     const accessToken = await getAccessToken(mc.domain, mc.client_id, mc.client_secret);
-    const personaApiKey = await getPersonaApiKey();
 
     // Must run before createPasskeyOtpConnection — Auth0 rejects email-OTP verification
     // on a connection unless the tenant already has Identifier First enabled.
     await updatePromptSettings(mc.domain, accessToken);
 
-    await createPersonaActionsAndBind(mc.domain, accessToken, personaApiKey);
+    // ── IVR / Persona identity-verification actions ──────────────────────────
+    // Commented out: Persona inquiry-lookup and account-sync post-login actions
+    // are only provisioned when the customer has explicitly requested identity
+    // verification (IVR) as part of their service agreement. Enable by passing
+    // identityVerificationEnabled: true in the EventBridge detail payload and
+    // un-commenting the block below.
+    //
+    // const personaApiKey = await getPersonaApiKey();
+    // await createPersonaActionsAndBind(mc.domain, accessToken, personaApiKey);
+
     const passkeyConnectionId = await createPasskeyOtpConnection(mc.domain, accessToken);
     await createLogStream(mc.domain, accessToken);
 
-    // Third-party MCP access: enable CIMD, register the Claude client, create the
-    // tenant's MCP resource server, and grant the client access to it. Core to
-    // the MCP feature, so a failure marks the tenant failed.
+    // Third-party MCP access: enable CIMD, register clients (Claude, VS Code,
+    // GitHub Copilot CLI, Zed), create the tenant's MCP resource server, and
+    // grant each client access to it. Core to the MCP feature; failure marks
+    // the tenant failed.
     if (!MCP_RESOURCE_BASE_URL) {
       throw new Error('MCP_RESOURCE_BASE_URL is not configured');
     }
@@ -945,10 +979,10 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     // promote the database connection(s) as well as the enterprise connector
     // (promoted inside ensureCiamEnterpriseConnection).
     await promoteDatabaseConnectionsToDomain(mc.domain, accessToken);
-    const cimdClientId = await registerClaudeCimdClient(mc.domain, accessToken);
+    const cimdClientIds = await registerAllCimdClients(mc.domain, accessToken);
     await ensureMcpResourceServer(mc.domain, accessToken, mcpResourceIdentifier);
-    await ensureClaudeClientGrant(mc.domain, accessToken, cimdClientId, mcpResourceIdentifier);
-    console.log(`MCP configured: client_id=${cimdClientId} resource=${mcpResourceIdentifier}`);
+    await ensureAllCimdClientGrants(mc.domain, accessToken, cimdClientIds, mcpResourceIdentifier);
+    console.log(`MCP configured: clients=[${cimdClientIds.join(',')}] resource=${mcpResourceIdentifier}`);
 
     let warning: string | undefined;
 
@@ -963,13 +997,17 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
       warning = `Event bus wiring failed: ${msg}`;
     }
 
-    try {
-      await createPortal(mc.domain, accessToken, passkeyConnectionId);
-    } catch (portalErr) {
-      const msg = (portalErr as Error).message;
-      console.error('Portal configuration failed (non-fatal):', msg);
-      warning = `Portal setup failed: ${msg}`;
-    }
+    // ── Universal Portal provisioning ────────────────────────────────────────
+    // Commented out: the Portals API is not yet GA. Re-enable once Auth0
+    // promotes it to general availability.
+    //
+    // try {
+    //   await createPortal(mc.domain, accessToken, passkeyConnectionId);
+    // } catch (portalErr) {
+    //   const msg = (portalErr as Error).message;
+    //   console.error('Portal configuration failed (non-fatal):', msg);
+    //   warning = `Portal setup failed: ${msg}`;
+    // }
 
     // Enterprise OIDC connector to ciam (optional until creds are configured).
     if (CIAM_OIDC_CLIENT_ID && CIAM_OIDC_CLIENT_SECRET_OCID) {
@@ -991,7 +1029,7 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     }
 
     await markTenantStatus(tenantId, 'ready', undefined, warning);
-    console.log(`Tenant ${tenantId} configured successfully${warning ? ' (with portal warning)' : ''}`);
+    console.log(`Tenant ${tenantId} configured successfully${warning ? ' (with warning)' : ''}`);
   } catch (err) {
     const message = (err as Error).message;
     console.error('Configuration error:', message);
