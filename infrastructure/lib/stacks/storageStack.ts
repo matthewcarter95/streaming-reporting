@@ -24,17 +24,32 @@ export class StorageStack extends cdk.Stack {
       versioned: false,
       lifecycleRules: [
         {
+          // Transition tenant event data to Intelligent-Tiering after 90 days.
+          // IA has no minimum object size, so the small gzipped event files
+          // (typically 300–600 B) are eligible — unlike Glacier which has a
+          // 128 KB account-level minimum that would silently skip all of them.
           id: 'archive-events',
           prefix: 'tenant=',
           transitions: [{
-            storageClass: s3.StorageClass.GLACIER,
+            storageClass: s3.StorageClass.INTELLIGENT_TIERING,
             transitionAfter: cdk.Duration.days(90),
           }],
+          // Hard expiry after 365 days — analytics data beyond a year has no
+          // operational value and would otherwise accumulate indefinitely.
+          expiration: cdk.Duration.days(365),
+          // Clean up incomplete multipart uploads that otherwise persist and
+          // accrue storage charges without ever becoming readable objects.
+          abortIncompleteMultipartUploadAfter: cdk.Duration.days(7),
         },
         {
+          // Athena writes a .csv + .csv.metadata pair for every query execution.
+          // At the current polling cadence (~860 pairs/day) these accumulate
+          // quickly. 7 days is enough for any debugging need; queries older than
+          // that are never re-read.
           id: 'expire-athena-results',
           prefix: 'athena-results/',
-          expiration: cdk.Duration.days(30),
+          expiration: cdk.Duration.days(7),
+          abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
       ],
       removalPolicy: cdk.RemovalPolicy.RETAIN,
