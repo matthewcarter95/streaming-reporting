@@ -6,6 +6,9 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as apigatewayv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as integrations from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import * as authorizers from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
+import * as acm from 'aws-cdk-lib/aws-certificatemanager';
+import * as route53 from 'aws-cdk-lib/aws-route53';
+import * as route53Targets from 'aws-cdk-lib/aws-route53-targets';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import { NodejsFunction, OutputFormat } from 'aws-cdk-lib/aws-lambda-nodejs';
@@ -21,7 +24,7 @@ export class ApiStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ApiStackProps) {
     super(scope, id, props);
 
-    const { eventsBucket, athenaWorkgroup } = props.storageStack;
+    const { eventsBucket, athenaWorkgroup, tenantMappingTable } = props.storageStack;
 
     // Analytics pipeline resources created by ingestStack.ts. Their names are
     // stable, so the ARNs are constructed directly (no cross-stack reference).
@@ -30,27 +33,100 @@ export class ApiStack extends cdk.Stack {
     const ebFirehoseRoleArn = (this.node.tryGetContext('ebFirehoseRoleArn') as string | undefined)
       ?? `arn:aws:iam::${this.account}:role/auth0-analytics-eb-firehose-role`;
 
-    // Third-party MCP client (Claude) is registered by importing its CIMD URL.
-    const claudeCimdUrl = (this.node.tryGetContext('claudeCimdUrl') as string | undefined)
-      ?? 'https://claude.ai/oauth/mcp-oauth-client-metadata';
-
-    // Enterprise OIDC connector federating each tenant to a shared upstream IdP.
-    // Skipped by configure-tenant until both the client id and secret ARN are set.
-    const ciamOidcDiscoveryUrl = (this.node.tryGetContext('ciamOidcDiscoveryUrl') as string | undefined)
-      ?? `https://${this.node.tryGetContext('auth0Domain')}/.well-known/openid-configuration`;
-    const ciamOidcClientId = (this.node.tryGetContext('ciamOidcClientId') as string | undefined) ?? '';
-    const ciamOidcClientSecretArn = (this.node.tryGetContext('ciamOidcClientSecretArn') as string | undefined) ?? '';
-
     const auth0Domain = this.node.tryGetContext('auth0Domain') as string;
     const auth0Audience = this.node.tryGetContext('auth0Audience') as string;
-    const tenantClaim = (this.node.tryGetContext('tenantClaim') as string | undefined) ?? 'org_id';
+    const tenantClaim = (this.node.tryGetContext('tenantClaim') as string | undefined) ?? 'sub';
     const corsOrigins = ((this.node.tryGetContext('corsOrigins') as string | undefined) ?? '*').split(',');
-    const additionalIssuers = ((this.node.tryGetContext('additionalIssuers') as string | undefined) ?? '').split(',').filter(Boolean);
 
-    const trustedIssuers = [
-      `https://${auth0Domain}/`,
-      ...additionalIssuers,
-    ].join(',');
+    // ── MCP public endpoint ────────────────────────────────────────────────────
+    // The tenant MCP server is published on a stable custom domain so that the
+    // per-tenant OAuth resource identifier (and the protected-resource metadata
+    // URL that third-party agents discover) is a clean, permanent URL rather
+    // than the raw execute-api endpoint.
+    const mcpDomainName      = (this.node.tryGetContext('mcpDomainName')      as string | undefined) ?? 'ciam-mcp.dvlysolutions.com';
+    const mcpHostedZoneId    = (this.node.tryGetContext('mcpHostedZoneId')    as string | undefined) ?? 'Z01308961Z6O5C3EZ6GNV';
+    const mcpHostedZoneName  = (this.node.tryGetContext('mcpHostedZoneName')  as string | undefined) ?? 'dvlysolutions.com';
+    const mcpBaseUrl         = `https://${mcpDomainName}`;
+
+    // Third-party MCP clients registered via CIMD. Each URL is imported into
+    // every new tenant so the respective agent can initiate OAuth without manual
+    // app registration. Override per-deployment via CDK context if needed.
+    const claudeCimdUrl     = (this.node.tryGetContext('claudeCimdUrl')    as string | undefined) ?? 'https://claude.ai/oauth/claude-code-client-metadata';
+    const vscodeCimdUrl     = (this.node.tryGetContext('vscodeCimdUrl')    as string | undefined) ?? 'https://vscode.dev/oauth/client-metadata.json';
+    const copilotCimdUrl    = (this.node.tryGetContext('copilotCimdUrl')   as string | undefined) ?? 'https://github.com/copilot/cli/client-metadata.json';
+    const zedCimdUrl        = (this.node.tryGetContext('zedCimdUrl')       as string | undefined) ?? 'https://zed.dev/oauth/client-metadata.json';
+
+    // Enterprise OIDC connector: the tenant federates to our own ciam tenant.
+    const ciamOidcDiscoveryUrl    = (this.node.tryGetContext('ciamOidcDiscoveryUrl')    as string | undefined) ?? 'https://ciam.dvlysolutions.com/.well-known/openid-configuration';
+    const ciamOidcClientId        = (this.node.tryGetContext('ciamOidcClientId')        as string | undefined) ?? '';
+    const ciamOidcClientSecretOcid = (this.node.tryGetContext('ciamOidcClientSecretOcid') as string | undefined) ?? '';
+
+    // The authorizer trusts tokens issued by the custom domain.
+    // Auth0 custom domains issue tokens whose `iss` is the custom domain, not
+    // the underlying tenant URL, so we only need the one issuer here.
+    const trustedIssuers = `https://${auth0Domain}/`;
+
+    // Subs allowed to act on behalf of an end-user via the X-Auth0-Sub header
+    // (e.g. the chatbot's M2M client). Used by the authorizer and the
+    // provision-tenant / mcp-tenant Lambdas for trusted-proxy delegation.
+    const trustedProxySubs = (this.node.tryGetContext('trustedProxySubs') as string | undefined) ?? '';
+
+    // ── OCI Vault Secrets ──────────────────────────────────────────────────────
+    // Static and per-tenant secrets live in OCI Vault (Oracle Cloud). The
+    // Lambdas authenticate with OCI Signature v1 using an RSA key; the key PEM
+    // is stored (base64) in AWS SSM Parameter Store and fetched at cold start.
+    const ociRegion          = (this.node.tryGetContext('ociRegion')          as string | undefined) ?? 'us-ashburn-1';
+    const ociTenancyOcid     = (this.node.tryGetContext('ociTenancyOcid')     as string | undefined) ?? '';
+    const ociUserOcid        = (this.node.tryGetContext('ociUserOcid')        as string | undefined) ?? '';
+    const ociKeyFingerprint  = (this.node.tryGetContext('ociKeyFingerprint')  as string | undefined) ?? '';
+    const ociKeySsmName      = (this.node.tryGetContext('ociKeySsmName')      as string | undefined) ?? '/dvly/oci/private-key';
+    const ociVaultOcid       = (this.node.tryGetContext('ociVaultOcid')       as string | undefined) ?? '';
+    const ociCompartmentOcid = (this.node.tryGetContext('ociCompartmentOcid') as string | undefined) ?? '';
+    const ociKeyId           = (this.node.tryGetContext('ociKeyId')           as string | undefined) ?? '';
+
+    const teamsApiKeySecretOcid   = (this.node.tryGetContext('teamsApiKeySecretOcid')   as string | undefined) ?? '';
+    const personaApiKeySecretOcid = (this.node.tryGetContext('personaApiKeySecretOcid') as string | undefined) ?? '';
+
+    // ── Metronome / Stripe (Dvly customer provisioning) ──────────────────────
+    // A Dvly customer can own many tenants, so the provisioner looks the billing
+    // customer up by ingest alias and creates it only when missing (see
+    // provision-tenant/ensureDvlyCustomer). Tokens are held in OCI Vault; the
+    // writer token manages Metronome customers, the ingest token is only used by
+    // auth0-metronome-meter.
+    const metronomeBaseUrl            = (this.node.tryGetContext('metronomeBaseUrl')            as string | undefined) ?? 'https://api.metronome.com';
+    const metronomeCustomerTokenOcid  = (this.node.tryGetContext('metronomeCustomerTokenOcid')  as string | undefined) ?? '';
+    const stripeCustomerSecretOcid    = (this.node.tryGetContext('stripeCustomerSecretOcid')    as string | undefined) ?? '';
+
+    const ociEnv = {
+      OCI_REGION:           ociRegion,
+      OCI_TENANCY_OCID:     ociTenancyOcid,
+      OCI_USER_OCID:        ociUserOcid,
+      OCI_KEY_FINGERPRINT:  ociKeyFingerprint,
+      OCI_KEY_SSM_NAME:     ociKeySsmName,
+      OCI_VAULT_OCID:       ociVaultOcid,
+      OCI_COMPARTMENT_OCID: ociCompartmentOcid,
+      OCI_KEY_ID:           ociKeyId,
+    };
+
+    // Shared layer with the OCI Vault reader/writer (OCI Signature v1).
+    const ociSecretsLayer = new lambda.LayerVersion(this, 'OciSecretsLayer', {
+      layerVersionName: 'dvly-oci-secrets',
+      code: lambda.Code.fromAsset(path.join(__dirname, '../../layers/oci-secrets')),
+      compatibleRuntimes: [lambda.Runtime.NODEJS_22_X],
+      description: 'Read/write secrets in OCI Vault via OCI Signature v1 (RSA-SHA256)',
+    });
+
+    // The OCI private key is fetched from SSM (SecureString) at cold start.
+    const grantOciKeyRead = (fn: lambda.Function) => {
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['ssm:GetParameter'],
+        resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${ociKeySsmName}`],
+      }));
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        actions: ['kms:Decrypt'],
+        resources: [`arn:aws:kms:${this.region}:${this.account}:alias/aws/ssm`],
+      }));
+    };
 
     // Lambda authorizer — validates JWTs from any trusted issuer
     const authorizerLogGroup = new logs.LogGroup(this, 'AuthorizerLogGroup', {
@@ -69,12 +145,19 @@ export class ApiStack extends cdk.Stack {
       logGroup: authorizerLogGroup,
       environment: {
         TRUSTED_ISSUERS: trustedIssuers,
+        AUTH0_AUDIENCE: auth0Audience,
+        TENANT_MAPPING_TABLE: tenantMappingTable.tableName,
+        TRUSTED_PROXY_SUBS: trustedProxySubs,
       },
       bundling: {
+        // jose and @aws-sdk/client-dynamodb must be bundled; NOT available in the runtime layer
         externalModules: [],
         minify: true,
       },
     });
+
+    // Grant the authorizer read access to the tenant-mapping table
+    tenantMappingTable.grantReadData(authorizerFn);
 
     const lambdaAuthorizer = new authorizers.HttpLambdaAuthorizer(
       'Auth0LambdaAuthorizer',
@@ -82,7 +165,13 @@ export class ApiStack extends cdk.Stack {
       {
         authorizerName: 'auth0-multi-issuer',
         responseTypes: [authorizers.HttpLambdaResponseType.SIMPLE],
-        resultsCacheTtl: cdk.Duration.seconds(300),
+        // Caching MUST be off: the authorizer honors trusted-proxy delegation
+        // via the X-Auth0-Sub header, but the cache is keyed on the JWT alone
+        // (identitySource is Authorization only). With caching on, the first
+        // request's tenant set would be replayed for every later request that
+        // reuses the same M2M token — leaking tenants across end-users. TTL 0
+        // disables the cache so each request re-resolves tenants.
+        resultsCacheTtl: cdk.Duration.seconds(0),
         identitySource: ['$request.header.Authorization'],
       },
     );
@@ -107,7 +196,6 @@ export class ApiStack extends cdk.Stack {
         ATHENA_WORKGROUP: athenaWorkgroup.name,
         S3_RESULTS_BUCKET: eventsBucket.bucketName,
         TENANT_CLAIM: tenantClaim,
-        DEFAULT_TENANT: auth0Domain.split('.')[0], // e.g. dev-cs5j6vau
       },
       bundling: {
         // @aws-sdk/* is available in the Lambda Node 20 runtime
@@ -143,9 +231,7 @@ export class ApiStack extends cdk.Stack {
     eventsBucket.grantPut(reportingFn, 'athena-results/*');
 
     const teamsSlug           = (this.node.tryGetContext('teamsSlug')          as string | undefined) ?? '';
-    const teamsApiKeySecretArn = (this.node.tryGetContext('teamsApiKeySecretArn') as string | undefined)
-      ?? `arn:aws:secretsmanager:${this.region}:${this.account}:secret:auth0/teams/api-key`;
-    const defaultLocality     = (this.node.tryGetContext('defaultLocality')    as string | undefined) ?? 'US-3';
+    const defaultLocality     = (this.node.tryGetContext('defaultLocality')    as string | undefined) ?? 'us';
 
     const provisionerLogGroup = new logs.LogGroup(this, 'ProvisionerLogGroup', {
       logGroupName: '/aws/lambda/auth0-tenant-provisioner',
@@ -158,17 +244,24 @@ export class ApiStack extends cdk.Stack {
       entry: path.join(__dirname, '../lambda/provision-tenant/index.ts'),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_22_X,
-      timeout: cdk.Duration.seconds(30),
+      timeout: cdk.Duration.seconds(60),
       memorySize: 256,
       logGroup: provisionerLogGroup,
       environment: {
-        TRUSTED_ISSUERS:         trustedIssuers,
-        TEAMS_SLUG:              teamsSlug,
-        TEAMS_API_KEY_SECRET_ARN: teamsApiKeySecretArn,
-        DEFAULT_LOCALITY:        defaultLocality,
+        TRUSTED_ISSUERS:            trustedIssuers,
+        TEAMS_SLUG:                 teamsSlug,
+        TEAMS_API_KEY_SECRET_OCID:  teamsApiKeySecretOcid,
+        DEFAULT_LOCALITY:           defaultLocality,
+        TRUSTED_PROXY_SUBS:         trustedProxySubs,
+        TENANT_MAP_TABLE:           tenantMappingTable.tableName,
+        METRONOME_BASE_URL:         metronomeBaseUrl,
+        METRONOME_CUSTOMER_TOKEN_OCID: metronomeCustomerTokenOcid,
+        STRIPE_CUSTOMER_SECRET_OCID:   stripeCustomerSecretOcid,
+        ...ociEnv,
       },
+      layers: [ociSecretsLayer],
       bundling: {
-        externalModules: ['@aws-sdk/*'],
+        externalModules: ['@aws-sdk/*', 'dvly-oci-secrets'],
         minify: true,
       },
     });
@@ -188,6 +281,11 @@ export class ApiStack extends cdk.Stack {
       projectionType: dynamodb.ProjectionType.ALL,
     });
 
+    // The reporting Lambda resolves tenant UUIDs -> slugs (tenant_name) via this
+    // table so Athena queries hit the correct partition.
+    reportingFn.addEnvironment('PROVISIONED_TENANTS_TABLE', tenantTable.tableName);
+    tenantTable.grantReadData(reportingFn);
+
     // Provision Lambda: write status + publish EventBridge event
     provisionFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['dynamodb:PutItem'],
@@ -198,6 +296,9 @@ export class ApiStack extends cdk.Stack {
       resources: [`arn:aws:events:${this.region}:${this.account}:event-bus/default`],
     }));
     provisionFn.addEnvironment('TENANT_TABLE', tenantTable.tableName);
+    provisionFn.addEnvironment('TENANT_MAP_TABLE', tenantMappingTable.tableName);
+    // The provisioner records ownership (userId -> tenantId) when it creates a tenant
+    tenantMappingTable.grantWriteData(provisionFn);
 
     // Status Lambda
     const statusLogGroup = new logs.LogGroup(this, 'StatusLogGroup', {
@@ -222,8 +323,6 @@ export class ApiStack extends cdk.Stack {
     // Configure Lambda — runs after tenant creation to replicate the d_tenant
     // Terraform config (Actions, connection, log stream, prompt, portal) via
     // direct Management API calls, triggered by the tenant.provisioned event.
-    const personaApiKeySecretArn = (this.node.tryGetContext('personaApiKeySecretArn') as string | undefined)
-      ?? 'arn:aws:secretsmanager:us-east-1:204352680806:secret:dvly/idv/persona/apikey-lwVEYE';
     const personaDomain = (this.node.tryGetContext('personaDomain') as string | undefined) ?? 'withpersona.com';
     const personaInquiryTemplateId = this.node.tryGetContext('personaInquiryTemplateId') as string;
 
@@ -243,7 +342,7 @@ export class ApiStack extends cdk.Stack {
       logGroup: configureLogGroup,
       environment: {
         TENANT_TABLE:                  tenantTable.tableName,
-        PERSONA_API_KEY_SECRET_ARN:    personaApiKeySecretArn,
+        PERSONA_API_KEY_SECRET_OCID:   personaApiKeySecretOcid,
         PERSONA_DOMAIN:                personaDomain,
         PERSONA_INQUIRY_TEMPLATE_ID:   personaInquiryTemplateId,
         EVENTBRIDGE_AWS_ACCOUNT_ID:    this.account,
@@ -253,13 +352,18 @@ export class ApiStack extends cdk.Stack {
         DELIVERY_STREAM_ARN:           deliveryStreamArn,
         EB_FIREHOSE_ROLE_ARN:          ebFirehoseRoleArn,
         // MCP / third-party federation config (see configure-tenant/index.ts).
-        // MCP_RESOURCE_BASE_URL is added below once the HttpApi exists.
+        MCP_RESOURCE_BASE_URL:         mcpBaseUrl,
         CLAUDE_CIMD_URL:               claudeCimdUrl,
+        VSCODE_CIMD_URL:               vscodeCimdUrl,
+        COPILOT_CIMD_URL:              copilotCimdUrl,
+        ZED_CIMD_URL:                  zedCimdUrl,
         CIAM_OIDC_DISCOVERY_URL:       ciamOidcDiscoveryUrl,
         CIAM_OIDC_CLIENT_ID:           ciamOidcClientId,
-        CIAM_OIDC_CLIENT_SECRET_ARN:   ciamOidcClientSecretArn,
+        CIAM_OIDC_CLIENT_SECRET_OCID:  ciamOidcClientSecretOcid,
+        ...ociEnv,
       },
-      bundling: { externalModules: ['@aws-sdk/*'], minify: true },
+      layers: [ociSecretsLayer],
+      bundling: { externalModules: ['@aws-sdk/*', 'dvly-oci-secrets'], minify: true },
     });
 
     // Wire each new tenant's Auth0 partner event bus to the analytics Firehose:
@@ -288,14 +392,7 @@ export class ApiStack extends cdk.Stack {
     }));
 
     tenantTable.grantWriteData(configureFn);
-    configureFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['secretsmanager:GetSecretValue'],
-      resources: [
-        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:auth0/tenants/*`,
-        personaApiKeySecretArn,
-        ...(ciamOidcClientSecretArn ? [ciamOidcClientSecretArn] : []),
-      ],
-    }));
+    grantOciKeyRead(configureFn);
 
     new events.Rule(this, 'TenantProvisionedRule', {
       eventPattern: {
@@ -321,7 +418,12 @@ export class ApiStack extends cdk.Stack {
       timeout: cdk.Duration.seconds(30),
       memorySize: 512,
       logGroup: mcpLogGroup,
-      environment: { TENANT_TABLE: tenantTable.tableName },
+      environment: {
+        TENANT_TABLE: tenantTable.tableName,
+        TRUSTED_PROXY_SUBS: trustedProxySubs,
+        ...ociEnv,
+      },
+      layers: [ociSecretsLayer],
       // ESM output (not the default CJS) — @auth0/auth0-mcp-server's analytics
       // util uses createRequire(import.meta.url) to load its package.json;
       // esbuild's CJS shim for import.meta.url resolves to undefined, which
@@ -336,7 +438,7 @@ export class ApiStack extends cdk.Stack {
       // relative path. Installing it as a real node_modules package keeps
       // its internal directory layout (and that lookup) intact.
       bundling: {
-        externalModules: ['@aws-sdk/*'],
+        externalModules: ['@aws-sdk/*', 'dvly-oci-secrets'],
         nodeModules: ['@auth0/auth0-mcp-server'],
         minify: true,
         format: OutputFormat.ESM,
@@ -345,68 +447,30 @@ export class ApiStack extends cdk.Stack {
     });
 
     tenantTable.grantReadData(mcpFn);
-    mcpFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['secretsmanager:GetSecretValue'],
-      resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:auth0/tenants/*`],
-    }));
+    grantOciKeyRead(mcpFn);
     mcpFn.addEnvironment('TRUSTED_ISSUERS', trustedIssuers);
+    // Third-party calls are authorized against the assignment table.
+    mcpFn.addEnvironment('TENANT_MAP_TABLE', tenantMappingTable.tableName);
+    tenantMappingTable.grantReadData(mcpFn);
 
-    // Dedicated authorizer for /mcp/{tenantId} — additive, does not touch the
-    // shared Auth0LambdaAuthorizer used by /tenants and /reports. Trusts the
-    // same static issuer list first, then falls back to verifying against a
-    // tenant's own Auth0 domain (for 3rd-party MCP clients federated into that
-    // tenant via CIMD + enterprise connection).
-    const mcpAuthorizerLogGroup = new logs.LogGroup(this, 'McpAuthorizerLogGroup', {
-      logGroupName: '/aws/lambda/auth0-tenant-mcp-authorizer',
-      retention: logs.RetentionDays.ONE_WEEK,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
-    });
+    // No Lambda authorizer on /mcp/{tenantId}: API Gateway authorizers return
+    // their own bare 401 whenever the Authorization header is missing, which
+    // pre-empts the RFC 9728 WWW-Authenticate/resource_metadata challenge that
+    // OAuth discovery needs. The mcp-tenant Lambda verifies JWTs itself
+    // (trusted issuers first, then the tenant's own Auth0 domain for
+    // third-party clients) so a single endpoint serves both flows.
 
-    const mcpAuthorizerFn = new NodejsFunction(this, 'McpAuthorizerFunction', {
-      functionName: 'auth0-tenant-mcp-authorizer',
-      entry: path.join(__dirname, '../lambda/mcp-authorizer/index.ts'),
-      handler: 'handler',
-      runtime: lambda.Runtime.NODEJS_22_X,
-      timeout: cdk.Duration.seconds(10),
-      memorySize: 128,
-      logGroup: mcpAuthorizerLogGroup,
-      environment: {
-        TRUSTED_ISSUERS: trustedIssuers,
-        TENANT_TABLE: tenantTable.tableName,
-      },
-      bundling: { externalModules: ['@aws-sdk/*'], minify: true },
-    });
-    tenantTable.grantReadData(mcpAuthorizerFn);
-
-    const mcpLambdaAuthorizer = new authorizers.HttpLambdaAuthorizer(
-      'McpAuthorizer',
-      mcpAuthorizerFn,
-      {
-        authorizerName: 'auth0-mcp-multi-tenant',
-        responseTypes: [authorizers.HttpLambdaResponseType.SIMPLE],
-        resultsCacheTtl: cdk.Duration.seconds(300),
-        identitySource: ['$request.header.Authorization'],
-      },
-    );
-
-    // Read the Teams API key at runtime (never in env vars or CloudFormation)
-    provisionFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['secretsmanager:GetSecretValue'],
-      resources: [teamsApiKeySecretArn],
-    }));
-
-    // Write management_client credentials for each provisioned tenant
-    provisionFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
-      resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:auth0/tenants/*`],
-    }));
+    // The provisioner reads the Teams key from OCI Vault and writes each
+    // tenant's management_client credentials to OCI Vault too, so it only
+    // needs the SSM-stored OCI signing key.
+    grantOciKeyRead(provisionFn);
 
     const httpApi = new apigatewayv2.HttpApi(this, 'ReportingApi', {
       apiName: 'auth0-analytics-api',
       corsPreflight: {
         allowOrigins: corsOrigins,
         allowMethods: [apigatewayv2.CorsHttpMethod.GET, apigatewayv2.CorsHttpMethod.POST, apigatewayv2.CorsHttpMethod.OPTIONS],
-        allowHeaders: ['Authorization', 'Content-Type'],
+        allowHeaders: ['Authorization', 'Content-Type', 'X-Auth0-Sub', 'X-Auth0-Email'],
         maxAge: cdk.Duration.hours(1),
       },
     });
@@ -420,11 +484,15 @@ export class ApiStack extends cdk.Stack {
       authorizer: lambdaAuthorizer,
     });
 
+    // No Lambda authorizer on POST /tenants: the authorizer's tenant-mapping
+    // check requires the user to already own a tenant, which blocks first-time
+    // provisioning. The provision-tenant Lambda performs its own full JWT
+    // verification (jwtVerify against TRUSTED_ISSUERS) and trusted-proxy
+    // delegation checks, so the authorizer is redundant here.
     httpApi.addRoutes({
       path: '/tenants',
       methods: [apigatewayv2.HttpMethod.POST],
       integration: new integrations.HttpLambdaIntegration('TenantProvisionerIntegration', provisionFn),
-      authorizer: lambdaAuthorizer,
     });
 
     httpApi.addRoutes({
@@ -440,7 +508,6 @@ export class ApiStack extends cdk.Stack {
       path: '/mcp/{tenantId}',
       methods: [apigatewayv2.HttpMethod.POST],
       integration: mcpIntegration,
-      authorizer: mcpLambdaAuthorizer,
     });
 
     // Protected Resource Metadata (RFC 9728) — unauthenticated by design;
@@ -455,32 +522,53 @@ export class ApiStack extends cdk.Stack {
       integration: mcpIntegration,
     });
 
-    mcpFn.addEnvironment('API_BASE_URL', httpApi.apiEndpoint);
-    // The tenant's OAuth resource identifier is `${base}/mcp/${tenantId}`, which
-    // must equal what mcp-tenant expects as `aud` (API_BASE_URL above).
-    configureFn.addEnvironment('MCP_RESOURCE_BASE_URL', httpApi.apiEndpoint);
-
-    // Function URL for third-party MCP clients (e.g. Claude). API Gateway's
-    // Lambda authorizer rejects a missing Authorization header with a bare 401
-    // before any code runs, so it can never emit the WWW-Authenticate header
-    // that OAuth discovery (RFC 9728) depends on. The Function URL has no
-    // authorizer: the Lambda itself returns the 401 + WWW-Authenticate and
-    // verifies the JWT. The first-party chatbot keeps using /mcp/{tenantId}
-    // through API Gateway.
-    const mcpFnUrl = mcpFn.addFunctionUrl({
-      authType: lambda.FunctionUrlAuthType.NONE,
-      cors: {
-        allowedOrigins: ['*'],
-        allowedMethods: [lambda.HttpMethod.GET, lambda.HttpMethod.POST],
-        allowedHeaders: ['Authorization', 'Content-Type', 'Accept', 'Mcp-Protocol-Version'],
-        exposedHeaders: ['WWW-Authenticate'],
-      },
+    // Public custom domain for the MCP server. The resource identifier baked
+    // into each tenant's resource server is `${mcpBaseUrl}/mcp/{tenantId}`, so
+    // this must be stable — changing it invalidates every tenant's resource server.
+    const mcpHostedZone = route53.HostedZone.fromHostedZoneAttributes(this, 'McpHostedZone', {
+      hostedZoneId: mcpHostedZoneId,
+      zoneName:     mcpHostedZoneName,
     });
 
-    new cdk.CfnOutput(this, 'TenantMcpFunctionUrl', {
-      value: mcpFnUrl.url,
-      description: 'MCP endpoint for 3rd-party clients: <url>mcp/{tenantId}',
+    const mcpCertificate = new acm.Certificate(this, 'McpCertificate', {
+      domainName: mcpDomainName,
+      validation: acm.CertificateValidation.fromDns(mcpHostedZone),
     });
+
+    const mcpDomain = new apigatewayv2.DomainName(this, 'McpDomainName', {
+      domainName:  mcpDomainName,
+      certificate: mcpCertificate,
+    });
+
+    // Map the domain to the HttpApi's $default stage (all routes, incl. the
+    // unauthenticated /.well-known/oauth-protected-resource path).
+    new apigatewayv2.ApiMapping(this, 'McpApiMapping', {
+      api:        httpApi,
+      domainName: mcpDomain,
+    });
+
+    new route53.ARecord(this, 'McpDomainAliasRecord', {
+      zone:       mcpHostedZone,
+      recordName: mcpDomainName,
+      target:     route53.RecordTarget.fromAlias(
+        new route53Targets.ApiGatewayv2DomainProperties(mcpDomain.regionalDomainName, mcpDomain.regionalHostedZoneId),
+      ),
+    });
+
+    mcpFn.addEnvironment('API_BASE_URL', mcpBaseUrl);
+
+    new cdk.CfnOutput(this, 'McpResourceBaseUrl', {
+      value:       mcpBaseUrl,
+      description: 'Public base URL for the tenant MCP server (resource identifier prefix)',
+      exportName:  'Auth0Analytics-McpResourceBaseUrl',
+    });
+
+    // Both first-party (chatbot) and third-party (agent) traffic use a single
+    // endpoint: /mcp/{tenantId} through API Gateway. The authorizer lets
+    // token-less requests through so the Lambda can emit the RFC 9728 401 +
+    // WWW-Authenticate challenge that OAuth discovery depends on; real tokens
+    // are still verified here (trusted issuers first, then the tenant's own
+    // Auth0 domain for third-party clients).
 
     new cdk.CfnOutput(this, 'TenantProvisionerFunctionArn', {
       value: provisionFn.functionArn,
