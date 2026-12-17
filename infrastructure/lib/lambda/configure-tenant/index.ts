@@ -58,6 +58,7 @@ const MCP_RESOURCE_BASE_URL = process.env.MCP_RESOURCE_BASE_URL ?? '';
 //
 // Claude Desktop / Claude Code — Anthropic's official MCP OAuth CIMD
 const CLAUDE_CIMD_URL   = process.env.CLAUDE_CIMD_URL   ?? 'https://claude.ai/oauth/claude-code-client-metadata';
+const CLAUDE_WEB_CIMD_URL = process.env.CLAUDE_WEB_CIMD_URL ?? 'https://claude.ai/oauth/mcp-oauth-client-metadata';
 // VS Code GitHub Copilot extension
 const VSCODE_CIMD_URL   = process.env.VSCODE_CIMD_URL   ?? 'https://vscode.dev/oauth/client-metadata.json';
 // GitHub Copilot CLI
@@ -169,6 +170,7 @@ interface EventBridgeDetail {
   // Determines which single CIMD client is registered at provision time.
   // Additional agents can be registered later via MCP tools.
   agent?:      string;
+  custom_domain_hostname?: string;
 }
 
 // Cached across warm invocations — this tenant's secret never changes mid-flight
@@ -772,16 +774,24 @@ async function registerCimdClient(domain: string, accessToken: string, cimdUrl: 
   return body.client_id;
 }
 
-// Register the single CIMD client chosen by the user during provisioning.
+// Register the CIMD clients chosen by the user during provisioning.
 // Falls back to Claude if the agent slug is unknown or not provided.
 // All other CIMD URLs are available for on-demand registration via MCP tools.
-async function registerSelectedCimdClient(
+async function registerSelectedCimdClients(
   domain: string, accessToken: string, agentSlug: string | undefined,
-): Promise<string> {
+): Promise<string[]> {
   const slug = (agentSlug ?? 'claude').toLowerCase();
-  const cimdUrl = AGENT_CIMD_MAP[slug] ?? CLAUDE_CIMD_URL;
-  console.log(`Registering CIMD client for agent "${slug}": ${cimdUrl}`);
-  return withRetry(() => registerCimdClient(domain, accessToken, cimdUrl));
+  const selected = AGENT_CIMD_MAP[slug];
+  const urls = selected
+    ? (slug === 'claude' ? [selected, CLAUDE_WEB_CIMD_URL] : [selected])
+    : [CLAUDE_CIMD_URL, CLAUDE_WEB_CIMD_URL];
+  const clientIds: string[] = [];
+  for (const cimdUrl of urls) {
+    if (clientIds.length) await sleep(1000);
+    console.log(`Registering CIMD client for agent "${slug}": ${cimdUrl}`);
+    clientIds.push(await withRetry(() => registerCimdClient(domain, accessToken, cimdUrl)));
+  }
+  return clientIds;
 }
 
 // Create (or reconcile) the resource server representing this tenant's MCP
@@ -948,13 +958,17 @@ const MULTIPART_PUBLIC_SUFFIXES = [
   'co.in', 'co.jp', 'co.kr', 'co.za', 'com.tw', 'com.ar', 'com.pe', 'com.co', 'com.uy',
 ];
 
-function deriveApexDomain(email?: string): string | null {
-  const raw = String(email || '').trim().toLowerCase();
-  const at = raw.lastIndexOf('@');
-  if (at < 1 || at === raw.length - 1) return null;
-  const host = raw.slice(at + 1).replace(/\.$/, '');
-  if (!/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(host)) return null;
-  if (CONSUMER_EMAIL_DOMAINS.has(host)) return null;
+function normalizeHostname(value?: string): string | null {
+  const host = String(value || '').trim().toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/\.$/, '');
+  return /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(host) ? host : null;
+}
+
+function deriveApexFromHostname(value?: string): string | null {
+  const host = normalizeHostname(value);
+  if (!host) return null;
   const labels = host.split('.');
   for (const suffix of MULTIPART_PUBLIC_SUFFIXES) {
     const suffixLabels = suffix.split('.');
@@ -964,6 +978,15 @@ function deriveApexDomain(email?: string): string | null {
   }
   if (labels.length >= 2) return labels.slice(-2).join('.');
   return null;
+}
+
+function deriveApexDomain(email?: string): string | null {
+  const raw = String(email || '').trim().toLowerCase();
+  const at = raw.lastIndexOf('@');
+  if (at < 1 || at === raw.length - 1) return null;
+  const host = raw.slice(at + 1).replace(/\.$/, '');
+  if (!normalizeHostname(host) || CONSUMER_EMAIL_DOMAINS.has(host)) return null;
+  return deriveApexFromHostname(host);
 }
 
 interface CustomDomainVerificationMethod {
@@ -1019,9 +1042,9 @@ function parseCustomDomain(raw: Record<string, any> | undefined, apexDomain: str
 }
 
 async function ensureCustomDomain(
-  domain: string, accessToken: string, apexDomain: string,
+  domain: string, accessToken: string, apexDomain: string, requestedHostname?: string,
 ): Promise<CustomDomainInfo> {
-  const customDomain = `auth.${apexDomain}`;
+  const customDomain = normalizeHostname(requestedHostname) || `auth.${apexDomain}`;
   const payload = {
     domain: customDomain,
     type: 'auth0_managed_certs',
@@ -1253,7 +1276,13 @@ async function markTenantStatus(
 }
 
 export const handler = async (event: { detail: EventBridgeDetail }) => {
-  const { tenant_id: tenantId, domain, enable_idv: enableIdv = false, agent: agentSlug } = event.detail;
+  const {
+    tenant_id: tenantId,
+    domain,
+    enable_idv: enableIdv = false,
+    agent: agentSlug,
+    custom_domain_hostname: requestedCustomDomainHostname,
+  } = event.detail;
   console.log(`Configuring tenant ${tenantId} (${domain}) agent=${agentSlug ?? 'claude(default)'} idv=${enableIdv}`);
 
   try {
@@ -1280,10 +1309,13 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
       emailWarning = `SES email provider setup failed: ${msg}`;
     }
 
-    const apexDomain = deriveApexDomain(mc.created_by_email);
+    const requestedHostname = normalizeHostname(requestedCustomDomainHostname) || undefined;
+    const apexDomain = requestedHostname
+      ? deriveApexFromHostname(requestedHostname)
+      : deriveApexDomain(mc.created_by_email);
     if (apexDomain) {
       try {
-        const customDomainInfo = await withRetry(() => ensureCustomDomain(mc.domain, accessToken, apexDomain));
+        const customDomainInfo = await withRetry(() => ensureCustomDomain(mc.domain, accessToken, apexDomain, requestedHostname));
         await storeCustomDomainInfo(tenantId, customDomainInfo);
         if (customDomainInfo.custom_domain_status === 'pending_verification') {
           customDomainWarning = `Custom domain ${customDomainInfo.custom_domain} DNS verification is pending`;
@@ -1310,7 +1342,7 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     }
 
     // ── Group 3: MCP / CIMD setup ─────────────────────────────────────────
-    // Enable CIMD tenant settings, promote connections, register all four CIMD
+    // Enable CIMD tenant settings, promote connections, register selected CIMD
     // clients (sequentially, 1 s apart), create the MCP resource server, and
     // grant each client — all with retry-on-429 and inter-call pacing.
     if (!MCP_RESOURCE_BASE_URL) {
@@ -1326,15 +1358,18 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     await sleep(1000);
 
     // Sequential registration — 1 s between each to avoid 429 bursts.
-    const cimdClientId = await registerSelectedCimdClient(mc.domain, accessToken, agentSlug);
+    const cimdClientIds = await registerSelectedCimdClients(mc.domain, accessToken, agentSlug);
     await sleep(1000);
 
     await withRetry(() => ensureMcpResourceServer(mc.domain, accessToken, mcpResourceIdentifier));
     await sleep(500);
 
-    // Grant the selected client access to the MCP resource server.
-    await ensureSelectedCimdClientGrant(mc.domain, accessToken, cimdClientId, mcpResourceIdentifier);
-    console.log(`MCP configured: agent=${agentSlug ?? 'claude(default)'} client_id=${cimdClientId} resource=${mcpResourceIdentifier}`);
+    // Grant the selected clients access to the MCP resource server.
+    for (let i = 0; i < cimdClientIds.length; i++) {
+      if (i) await sleep(500);
+      await ensureSelectedCimdClientGrant(mc.domain, accessToken, cimdClientIds[i], mcpResourceIdentifier);
+    }
+    console.log(`MCP configured: agent=${agentSlug ?? 'claude(default)'} client_ids=${cimdClientIds.join(',')} resource=${mcpResourceIdentifier}`);
 
     let warning: string | undefined = [emailWarning, customDomainWarning].filter(Boolean).join('; ') || undefined;
 

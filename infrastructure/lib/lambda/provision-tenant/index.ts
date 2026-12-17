@@ -256,6 +256,7 @@ interface TenantRequest {
   environment_tag?: string;
   agent?:           string;   // coding agent slug chosen during pre-flight prompt
   enable_idv?:      boolean;  // IDV opt-in confirmed during pre-flight prompt
+  custom_domain_hostname?: string;
 }
 
 interface ManagementClient {
@@ -395,12 +396,12 @@ async function writeOwnership(tenantId: string, userId: string, email: string) {
   }));
 }
 
-async function publishTenantProvisioned(tenantId: string, domain: string, region: string, type: string, agent?: string, enableIdv?: boolean) {
+async function publishTenantProvisioned(tenantId: string, domain: string, region: string, type: string, agent?: string, enableIdv?: boolean, customDomainHostname?: string) {
   await ebClient.send(new PutEventsCommand({
     Entries: [{
       Source:       'auth0.provisioner',
       DetailType:   'tenant.provisioned',
-      Detail:       JSON.stringify({ tenant_id: tenantId, domain, region, type, agent, enable_idv: !!enableIdv }),
+      Detail:       JSON.stringify({ tenant_id: tenantId, domain, region, type, agent, enable_idv: !!enableIdv, custom_domain_hostname: customDomainHostname }),
       EventBusName: 'default',
     }],
   }));
@@ -575,7 +576,7 @@ export const handler = async (event: LambdaEvent) => {
     await writeOwnership(tenant.tenant_id, effectiveSub, effectiveEmail);
 
     // 7. Publish event so configure Lambda can pick up async configuration
-    await publishTenantProvisioned(tenant.tenant_id, tenant.domain, region, type, req.agent, req.enable_idv);
+    await publishTenantProvisioned(tenant.tenant_id, tenant.domain, region, type, req.agent, req.enable_idv, req.custom_domain_hostname);
 
     // 8. Return 202 — configuration continues asynchronously
     return response(202, {
@@ -584,6 +585,7 @@ export const handler = async (event: LambdaEvent) => {
       domain:      tenant.domain,
       region,
       type,
+      custom_domain_hostname: req.custom_domain_hostname ?? null,
       status:      'provisioning',
     });
 
