@@ -299,6 +299,11 @@ export class ApiStack extends cdk.Stack {
     provisionFn.addEnvironment('TENANT_MAP_TABLE', tenantMappingTable.tableName);
     // The provisioner records ownership (userId -> tenantId) when it creates a tenant
     tenantMappingTable.grantWriteData(provisionFn);
+    // Needed for friendly-name reuse check (scan by tenant_name).
+    provisionFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['dynamodb:Scan'],
+      resources: [tenantTable.tableArn],
+    }));
 
     // Status Lambda
     const statusLogGroup = new logs.LogGroup(this, 'StatusLogGroup', {
@@ -454,6 +459,7 @@ export class ApiStack extends cdk.Stack {
         CIAM_OIDC_DISCOVERY_URL:       ciamOidcDiscoveryUrl,
         CIAM_OIDC_CLIENT_ID:           ciamOidcClientId,
         CIAM_OIDC_CLIENT_SECRET_OCID:  ciamOidcClientSecretOcid,
+        SES_SMTP_SSM_NAME:             '/dvly/auth0/ses-smtp',
         ...ociEnv,
       },
       layers: [ociSecretsLayer],
@@ -487,6 +493,14 @@ export class ApiStack extends cdk.Stack {
 
     tenantTable.grantWriteData(configureFn);
     grantOciKeyRead(configureFn);
+    configureFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['ssm:GetParameter'],
+      resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter/dvly/auth0/ses-smtp`],
+    }));
+    configureFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['kms:Decrypt'],
+      resources: [`arn:aws:kms:${this.region}:${this.account}:alias/aws/ssm`],
+    }));
 
     new events.Rule(this, 'TenantProvisionedRule', {
       eventPattern: {

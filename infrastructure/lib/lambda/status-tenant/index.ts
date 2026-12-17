@@ -23,6 +23,13 @@ export const handler = async (event: { pathParameters?: Record<string, string> }
   if (!result.Item) return response(404, { error: 'Tenant not found' });
 
   const item = result.Item;
+  let verificationMethods: unknown[] = [];
+  try {
+    const raw = item['custom_domain_verification_methods']?.S;
+    if (raw) verificationMethods = JSON.parse(raw) as unknown[];
+  } catch {
+    verificationMethods = [];
+  }
   return response(200, {
     tenant_id:        item['tenant_id']?.S,
     tenant_name:      item['tenant_name']?.S,
@@ -34,6 +41,17 @@ export const handler = async (event: { pathParameters?: Record<string, string> }
     created_by_sub:   item['created_by_sub']?.S,
     created_by_email: item['created_by_email']?.S,
     ...(item['created_by_phone']?.S ? { created_by_phone: item['created_by_phone'].S } : {}),
+    ...(item['custom_domain']?.S ? { custom_domain: item['custom_domain'].S } : {}),
+    ...(item['custom_domain_app_url']?.S ? { custom_domain_app_url: item['custom_domain_app_url'].S } : {}),
+    ...(item['custom_domain_apex']?.S ? { custom_domain_apex: item['custom_domain_apex'].S } : {}),
+    ...(item['custom_domain_rp_id']?.S ? { custom_domain_rp_id: item['custom_domain_rp_id'].S } : {}),
+    ...(item['custom_domain_id']?.S ? { custom_domain_id: item['custom_domain_id'].S } : {}),
+    ...(item['custom_domain_status']?.S ? { custom_domain_status: item['custom_domain_status'].S } : {}),
+    ...(item['custom_domain_verification_status']?.S ? { custom_domain_verification_status: item['custom_domain_verification_status'].S } : {}),
+    ...(item['custom_domain_cname_name']?.S ? { custom_domain_cname_name: item['custom_domain_cname_name'].S } : {}),
+    ...(item['custom_domain_cname_value']?.S ? { custom_domain_cname_value: item['custom_domain_cname_value'].S } : {}),
+    ...(item['custom_domain_error']?.S ? { custom_domain_error: item['custom_domain_error'].S } : {}),
+    ...(verificationMethods.length ? { custom_domain_verification_methods: verificationMethods } : {}),
     ...(item['delete_requested_at']?.S ? { delete_requested_at: item['delete_requested_at'].S } : {}),
     ...(item['deleted_at']?.S ? { deleted_at: item['deleted_at'].S } : {}),
     ...(item['last_delete_error']?.S ? { last_delete_error: item['last_delete_error'].S } : {}),

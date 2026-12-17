@@ -25,6 +25,7 @@ const dynamoClient  = new DynamoDBClient({ region });
 const TENANT_TABLE                = process.env.TENANT_TABLE ?? 'auth0-provisioned-tenants';
 const PERSONA_API_KEY_SECRET_OCID = process.env.PERSONA_API_KEY_SECRET_OCID!;
 const OCI_KEY_SSM_NAME            = process.env.OCI_KEY_SSM_NAME!;
+const SES_SMTP_SSM_NAME           = process.env.SES_SMTP_SSM_NAME ?? '';
 const PERSONA_DOMAIN              = process.env.PERSONA_DOMAIN ?? 'withpersona.com';
 const PERSONA_INQUIRY_TEMPLATE_ID = process.env.PERSONA_INQUIRY_TEMPLATE_ID!;
 const EVENTBRIDGE_AWS_ACCOUNT_ID  = process.env.EVENTBRIDGE_AWS_ACCOUNT_ID ?? '223778538359';
@@ -897,6 +898,243 @@ async function promoteDatabaseConnectionsToDomain(domain: string, accessToken: s
   }
 }
 
+interface SesSmtpConfig { host: string; port: number; user: string; pass: string; from: string; region?: string; }
+let _sesSmtp: SesSmtpConfig | null | undefined;
+async function getSesSmtpConfig(): Promise<SesSmtpConfig | null> {
+  if (_sesSmtp !== undefined) return _sesSmtp;
+  if (!SES_SMTP_SSM_NAME) { _sesSmtp = null; return null; }
+  const ssm = new SSMClient({ region });
+  const resp = await ssm.send(new GetParameterCommand({ Name: SES_SMTP_SSM_NAME, WithDecryption: true }));
+  _sesSmtp = JSON.parse(resp.Parameter?.Value ?? '{}') as SesSmtpConfig;
+  return _sesSmtp;
+}
+
+async function ensureSesEmailProvider(domain: string, accessToken: string): Promise<void> {
+  const cfg = await getSesSmtpConfig();
+  if (!cfg || !cfg.user || !cfg.pass) {
+    console.warn('SES email provider skipped: SES_SMTP_SSM_NAME not configured or incomplete');
+    return;
+  }
+  const payload = {
+    name: 'smtp',
+    enabled: true,
+    default_from_address: cfg.from || 'noreply@dvlysolutions.com',
+    credentials: { smtp_host: cfg.host, smtp_port: cfg.port || 587, smtp_user: cfg.user, smtp_pass: cfg.pass },
+  };
+  const createRes = await fetch(`https://${domain}/api/v2/emails/provider`, {
+    method: 'POST', headers: mgmtHeaders(accessToken), body: JSON.stringify(payload),
+  });
+  if (createRes.ok) { console.log('SES email provider created'); return; }
+  const createText = await createRes.text();
+  if (createRes.status === 409 || /already exists|configured/i.test(createText)) {
+    const patchRes = await fetch(`https://${domain}/api/v2/emails/provider`, {
+      method: 'PATCH', headers: mgmtHeaders(accessToken), body: JSON.stringify(payload),
+    });
+    if (!patchRes.ok) throw new Error(`Patch email provider failed ${patchRes.status}: ${await patchRes.text()}`);
+    console.log('SES email provider updated');
+    return;
+  }
+  throw new Error(`Create email provider failed ${createRes.status}: ${createText}`);
+}
+
+const CONSUMER_EMAIL_DOMAINS = new Set([
+  'gmail.com', 'googlemail.com', 'yahoo.com', 'yahoo.co.uk', 'outlook.com', 'hotmail.com',
+  'live.com', 'msn.com', 'aol.com', 'icloud.com', 'me.com', 'mac.com', 'proton.me',
+  'protonmail.com', 'protonmail.ch', 'mail.com', 'gmx.com', 'zoho.com',
+]);
+const MULTIPART_PUBLIC_SUFFIXES = [
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'sch.uk', 'com.au', 'net.au', 'org.au', 'edu.au',
+  'co.nz', 'net.nz', 'org.nz', 'com.br', 'com.cn', 'com.hk', 'com.mx', 'com.sg', 'com.tr',
+  'co.in', 'co.jp', 'co.kr', 'co.za', 'com.tw', 'com.ar', 'com.pe', 'com.co', 'com.uy',
+];
+
+function deriveApexDomain(email?: string): string | null {
+  const raw = String(email || '').trim().toLowerCase();
+  const at = raw.lastIndexOf('@');
+  if (at < 1 || at === raw.length - 1) return null;
+  const host = raw.slice(at + 1).replace(/\.$/, '');
+  if (!/^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(host)) return null;
+  if (CONSUMER_EMAIL_DOMAINS.has(host)) return null;
+  const labels = host.split('.');
+  for (const suffix of MULTIPART_PUBLIC_SUFFIXES) {
+    const suffixLabels = suffix.split('.');
+    if (host.endsWith(`.${suffix}`) && labels.length > suffixLabels.length) {
+      return labels.slice(-(suffixLabels.length + 1)).join('.');
+    }
+  }
+  if (labels.length >= 2) return labels.slice(-2).join('.');
+  return null;
+}
+
+interface CustomDomainVerificationMethod {
+  name?: string;
+  record?: string;
+  domain?: string;
+}
+
+interface CustomDomainInfo {
+  custom_domain: string;
+  apex_domain: string;
+  relying_party_identifier: string;
+  custom_domain_id?: string;
+  custom_domain_status?: string;
+  verification_status?: string;
+  cname_name?: string;
+  cname_value?: string;
+  verification_methods?: CustomDomainVerificationMethod[];
+}
+
+async function listCustomDomains(domain: string, accessToken: string): Promise<Array<Record<string, any>>> {
+  const res = await fetch(`https://${domain}/api/v2/custom-domains`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) throw new Error(`List custom domains failed ${res.status}: ${await res.text()}`);
+  const body = await res.json().catch(() => null) as any;
+  if (Array.isArray(body)) return body;
+  if (Array.isArray(body?.custom_domains)) return body.custom_domains;
+  return [];
+}
+
+function parseCustomDomain(raw: Record<string, any> | undefined, apexDomain: string): CustomDomainInfo {
+  const customDomain = String(raw?.domain || `auth.${apexDomain}`);
+  const methods: CustomDomainVerificationMethod[] = Array.isArray(raw?.verification?.methods)
+    ? raw.verification.methods.map((m: any) => ({
+        name: m?.name ? String(m.name) : undefined,
+        record: m?.record ? String(m.record) : undefined,
+        domain: m?.domain ? String(m.domain) : undefined,
+      }))
+    : [];
+  const cname = methods.find((m) => String(m.name || '').toLowerCase() === 'cname');
+  return {
+    custom_domain: customDomain,
+    apex_domain: apexDomain,
+    relying_party_identifier: String(raw?.relying_party_identifier || apexDomain),
+    custom_domain_id: raw?.custom_domain_id ? String(raw.custom_domain_id) : undefined,
+    custom_domain_status: raw?.status ? String(raw.status) : undefined,
+    verification_status: raw?.verification?.status ? String(raw.verification.status) : undefined,
+    cname_name: cname?.domain || customDomain,
+    cname_value: cname?.record || (raw?.origin_domain_name ? String(raw.origin_domain_name) : undefined),
+    verification_methods: methods,
+  };
+}
+
+async function ensureCustomDomain(
+  domain: string, accessToken: string, apexDomain: string,
+): Promise<CustomDomainInfo> {
+  const customDomain = `auth.${apexDomain}`;
+  const payload = {
+    domain: customDomain,
+    type: 'auth0_managed_certs',
+    tls_policy: 'recommended',
+    relying_party_identifier: apexDomain,
+  };
+  const existingList = await listCustomDomains(domain, accessToken);
+  let found = existingList.find((d) => String(d.domain || '').toLowerCase() === customDomain.toLowerCase());
+  let created = false;
+
+  if (!found) {
+    const createRes = await fetch(`https://${domain}/api/v2/custom-domains`, {
+      method: 'POST', headers: mgmtHeaders(accessToken), body: JSON.stringify(payload),
+    });
+    if (createRes.ok) {
+      found = await createRes.json() as Record<string, any>;
+      created = true;
+    } else {
+      const text = await createRes.text();
+      if (createRes.status !== 409) throw new Error(`Create custom domain failed ${createRes.status}: ${text}`);
+      const refreshed = await listCustomDomains(domain, accessToken);
+      found = refreshed.find((d) => String(d.domain || '').toLowerCase() === customDomain.toLowerCase());
+      if (!found) throw new Error(`Create custom domain failed ${createRes.status}: ${text}`);
+    }
+  }
+
+  let raw = found;
+  const id = raw?.custom_domain_id ? String(raw.custom_domain_id) : undefined;
+  if (id && String(raw?.relying_party_identifier || '') !== apexDomain) {
+    const patchRes = await fetch(`https://${domain}/api/v2/custom-domains/${encodeURIComponent(id)}`, {
+      method: 'PATCH', headers: mgmtHeaders(accessToken),
+      body: JSON.stringify({ relying_party_identifier: apexDomain }),
+    });
+    if (!patchRes.ok) throw new Error(`Update custom domain RP ID failed ${patchRes.status}: ${await patchRes.text()}`);
+    raw = { ...raw, relying_party_identifier: apexDomain };
+  }
+
+  if (id) {
+    const getRes = await fetch(`https://${domain}/api/v2/custom-domains/${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (getRes.ok) raw = await getRes.json() as Record<string, any>;
+  }
+
+  const info = parseCustomDomain(raw, apexDomain);
+  console.log(`Custom domain ${created ? 'created' : 'reused'}: ${info.custom_domain} rpId=${apexDomain} status=${info.custom_domain_status || 'unknown'}`);
+  return info;
+}
+
+async function storeCustomDomainInfo(
+  tenantId: string, info?: CustomDomainInfo, error?: string,
+) {
+  const names: Record<string, string> = {
+    '#customDomain': 'custom_domain',
+    '#customDomainAppUrl': 'custom_domain_app_url',
+    '#customDomainRpId': 'custom_domain_rp_id',
+    '#customDomainApex': 'custom_domain_apex',
+    '#customDomainId': 'custom_domain_id',
+    '#customDomainStatus': 'custom_domain_status',
+    '#customDomainVerificationStatus': 'custom_domain_verification_status',
+    '#customDomainCnameName': 'custom_domain_cname_name',
+    '#customDomainCnameValue': 'custom_domain_cname_value',
+    '#customDomainMethods': 'custom_domain_verification_methods',
+    '#customDomainError': 'custom_domain_error',
+  };
+  const values: Record<string, { S: string }> = {};
+  const setParts: string[] = [];
+  const removeParts: string[] = [];
+
+  if (info) {
+    values[':customDomain'] = { S: info.custom_domain };
+    values[':customDomainAppUrl'] = { S: `https://${info.custom_domain}` };
+    values[':customDomainRpId'] = { S: info.relying_party_identifier };
+    values[':customDomainApex'] = { S: info.apex_domain };
+    setParts.push(
+      '#customDomain = :customDomain',
+      '#customDomainAppUrl = :customDomainAppUrl',
+      '#customDomainRpId = :customDomainRpId',
+      '#customDomainApex = :customDomainApex',
+    );
+    const optional: Array<[string, string, string | undefined]> = [
+      [':customDomainId', '#customDomainId', info.custom_domain_id],
+      [':customDomainStatus', '#customDomainStatus', info.custom_domain_status],
+      [':customDomainVerificationStatus', '#customDomainVerificationStatus', info.verification_status],
+      [':customDomainCnameName', '#customDomainCnameName', info.cname_name],
+      [':customDomainCnameValue', '#customDomainCnameValue', info.cname_value],
+      [':customDomainMethods', '#customDomainMethods', JSON.stringify(info.verification_methods || [])],
+    ];
+    for (const [valueKey, nameKey, value] of optional) {
+      if (value) {
+        values[valueKey] = { S: value };
+        setParts.push(`${nameKey} = ${valueKey}`);
+      } else {
+        removeParts.push(nameKey);
+      }
+    }
+    removeParts.push('#customDomainError');
+  } else {
+    setParts.push('#customDomainError = :customDomainError');
+    values[':customDomainError'] = { S: error || 'Custom domain setup failed' };
+  }
+
+  let updateExpr = `SET ${setParts.join(', ')}`;
+  if (removeParts.length) updateExpr += ` REMOVE ${removeParts.join(', ')}`;
+  await dynamoClient.send(new UpdateItemCommand({
+    TableName: TENANT_TABLE,
+    Key: { tenant_id: { S: tenantId } },
+    UpdateExpression: updateExpr,
+    ExpressionAttributeNames: names,
+    ExpressionAttributeValues: values,
+  }));
+}
+
 async function getCiamOidcClientSecret(): Promise<string> {
   await initOci();
   return ociSecrets.getSecretByOcid(CIAM_OIDC_CLIENT_SECRET_OCID);
@@ -1021,6 +1259,8 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
   try {
     const mc = await getManagementClient(tenantId);
     const accessToken = await getAccessToken(mc.domain, mc.client_id, mc.client_secret);
+    let emailWarning: string | undefined;
+    let customDomainWarning: string | undefined;
 
     // ── Group 1: core login UX ────────────────────────────────────────────
     // Must run before createPasskeyOtpConnection — Auth0 rejects email-OTP
@@ -1030,6 +1270,34 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     const passkeyConnectionId = await createPasskeyOtpConnection(mc.domain, accessToken);
     await sleep(500);
     await createLogStream(mc.domain, accessToken);
+    await sleep(500);
+    // Configure tenant email provider (SES SMTP) for Auth0 emails.
+    try {
+      await withRetry(() => ensureSesEmailProvider(mc.domain, accessToken));
+    } catch (emailErr) {
+      const msg = (emailErr as Error).message;
+      console.error('SES email provider setup failed (non-fatal):', msg);
+      emailWarning = `SES email provider setup failed: ${msg}`;
+    }
+
+    const apexDomain = deriveApexDomain(mc.created_by_email);
+    if (apexDomain) {
+      try {
+        const customDomainInfo = await withRetry(() => ensureCustomDomain(mc.domain, accessToken, apexDomain));
+        await storeCustomDomainInfo(tenantId, customDomainInfo);
+        if (customDomainInfo.custom_domain_status === 'pending_verification') {
+          customDomainWarning = `Custom domain ${customDomainInfo.custom_domain} DNS verification is pending`;
+        }
+      } catch (customDomainErr) {
+        const msg = (customDomainErr as Error).message;
+        console.error('Custom domain setup failed (non-fatal):', msg);
+        customDomainWarning = `Custom domain setup failed: ${msg}`;
+        await storeCustomDomainInfo(tenantId, undefined, msg);
+      }
+    } else {
+      customDomainWarning = 'Custom domain skipped: owner email does not contain a usable business apex domain';
+      await storeCustomDomainInfo(tenantId, undefined, customDomainWarning);
+    }
 
     // ── Group 2: IVR / Persona identity-verification actions ─────────────
     // Only provisioned when the customer explicitly opted in to IDV (enable_idv=true).
@@ -1068,7 +1336,7 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     await ensureSelectedCimdClientGrant(mc.domain, accessToken, cimdClientId, mcpResourceIdentifier);
     console.log(`MCP configured: agent=${agentSlug ?? 'claude(default)'} client_id=${cimdClientId} resource=${mcpResourceIdentifier}`);
 
-    let warning: string | undefined;
+    let warning: string | undefined = [emailWarning, customDomainWarning].filter(Boolean).join('; ') || undefined;
 
     // ── Group 4: AWS-side EventBridge wiring (non-fatal) ─────────────────
     await sleep(500);
@@ -1077,7 +1345,8 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     } catch (busErr) {
       const msg = (busErr as Error).message;
       console.error('Event bus wiring failed (non-fatal):', msg);
-      warning = `Event bus wiring failed: ${msg}`;
+      const busWarning = `Event bus wiring failed: ${msg}`;
+      warning = warning ? `${warning}; ${busWarning}` : busWarning;
     }
 
     // ── Universal Portal provisioning ─────────────────────────────────────
