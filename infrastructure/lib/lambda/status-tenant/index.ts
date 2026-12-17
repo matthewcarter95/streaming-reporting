@@ -34,6 +34,10 @@ export const handler = async (event: { pathParameters?: Record<string, string> }
     created_by_sub:   item['created_by_sub']?.S,
     created_by_email: item['created_by_email']?.S,
     ...(item['created_by_phone']?.S ? { created_by_phone: item['created_by_phone'].S } : {}),
+    ...(item['delete_requested_at']?.S ? { delete_requested_at: item['delete_requested_at'].S } : {}),
+    ...(item['deleted_at']?.S ? { deleted_at: item['deleted_at'].S } : {}),
+    ...(item['last_delete_error']?.S ? { last_delete_error: item['last_delete_error'].S } : {}),
+    ...(item['next_delete_attempt_at']?.S ? { next_delete_attempt_at: item['next_delete_attempt_at'].S } : {}),
     ...(item['error']?.S ? { error: item['error'].S } : {}),
   });
 };

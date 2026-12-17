@@ -275,7 +275,7 @@ async function createTenant(payload: {
   locality:         string;
   environment_tag:  string;
 }): Promise<CreatedTenant> {
-  const res = await fetch(`${TEAMS_BASE}/api/tenants`, {
+  const res = await fetch(`${TEAMS_BASE}/api/v1/tenants`, {
     method: 'POST',
     headers: await teamsAuth(),
     body: JSON.stringify(payload),
@@ -331,6 +331,25 @@ async function elevateManagementClient(domain: string, clientId: string, clientS
   if (!patchRes.ok) {
     const body = await patchRes.text();
     throw new Error(`Grant elevation failed ${patchRes.status}: ${body}`);
+  }
+}
+
+async function assertTenantNameAvailable(tenantName: string) {
+  // Friendly names cannot be reused (including deactivated tenants). Table is small; scan is acceptable.
+  const { ScanCommand } = await import('@aws-sdk/client-dynamodb');
+  const res = await dynamoClient.send(new ScanCommand({
+    TableName: TENANT_TABLE,
+    ProjectionExpression: 'tenant_id, tenant_name, #s',
+    FilterExpression: 'tenant_name = :n',
+    ExpressionAttributeNames: { '#s': 'status' },
+    ExpressionAttributeValues: { ':n': { S: tenantName } },
+  }));
+  const existing = (res.Items || []).find(i => (i.tenant_name?.S || '') === tenantName);
+  if (existing) {
+    const status = existing.status?.S || 'unknown';
+    const err = new Error(`Tenant name "${tenantName}" is not available (status: ${status}). Friendly names cannot be reused.`) as Error & { statusCode?: number };
+    err.statusCode = 409;
+    throw err;
   }
 }
 
@@ -512,6 +531,7 @@ export const handler = async (event: LambdaEvent) => {
   }
 
   try {
+    if (req.tenant_name) await assertTenantNameAvailable(req.tenant_name);
     // 3. Create tenant
     const tenant = await createTenant({
       ...(req.tenant_name ? { tenant_name: req.tenant_name } : {}),

@@ -320,6 +320,100 @@ export class ApiStack extends cdk.Stack {
     });
     tenantTable.grantReadData(statusFn);
 
+    // Deactivate tenant (removes mapping; queues Auth0 Teams deletion)
+    const deactivateFn = new NodejsFunction(this, 'TenantDeactivateFunction', {
+      functionName: 'auth0-tenant-deactivate',
+      entry: path.join(__dirname, '../lambda/deactivate-tenant/index.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      timeout: cdk.Duration.seconds(15),
+      memorySize: 256,
+      logGroup: new logs.LogGroup(this, 'DeactivateLogGroup', {
+        logGroupName: '/aws/lambda/auth0-tenant-deactivate',
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
+      environment: {
+        TENANT_TABLE: tenantTable.tableName,
+        TENANT_MAP_TABLE: tenantMappingTable.tableName,
+      },
+      bundling: { externalModules: ['@aws-sdk/*'], minify: true },
+    });
+    tenantTable.grantReadWriteData(deactivateFn);
+    tenantMappingTable.grantReadWriteData(deactivateFn);
+    deactivateFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['events:PutEvents'],
+      resources: [`arn:aws:events:${this.region}:${this.account}:event-bus/default`],
+    }));
+
+    // Worker: performs Auth0 Teams tenant deletion (retriable; Teams may be 2/day limited)
+    const deleteWorkerFn = new NodejsFunction(this, 'TenantDeleteWorkerFunction', {
+      functionName: 'auth0-tenant-delete-worker',
+      entry: path.join(__dirname, '../lambda/delete-tenant-worker/index.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 256,
+      logGroup: new logs.LogGroup(this, 'DeleteWorkerLogGroup', {
+        logGroupName: '/aws/lambda/auth0-tenant-delete-worker',
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
+      environment: {
+        TENANT_TABLE: tenantTable.tableName,
+        TENANT_MAP_TABLE: tenantMappingTable.tableName,
+        TEAMS_SLUG: teamsSlug,
+        TEAMS_API_KEY_SECRET_OCID: teamsApiKeySecretOcid,
+        ...ociEnv,
+      },
+      layers: [ociSecretsLayer],
+      bundling: { externalModules: ['@aws-sdk/*', 'dvly-oci-secrets'], minify: true },
+    });
+    tenantTable.grantReadWriteData(deleteWorkerFn);
+    tenantMappingTable.grantReadWriteData(deleteWorkerFn);
+    grantOciKeyRead(deleteWorkerFn);
+
+    // Sweeper: retries delete_pending_retry tenants (handles 429/Teams daily limits)
+    const deleteSweeperFn = new NodejsFunction(this, 'TenantDeleteSweeperFunction', {
+      functionName: 'auth0-tenant-delete-sweeper',
+      entry: path.join(__dirname, '../lambda/delete-tenant-sweeper/index.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      timeout: cdk.Duration.seconds(60),
+      memorySize: 256,
+      logGroup: new logs.LogGroup(this, 'DeleteSweeperLogGroup', {
+        logGroupName: '/aws/lambda/auth0-tenant-delete-sweeper',
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
+      environment: {
+        TENANT_TABLE: tenantTable.tableName,
+      },
+      bundling: { externalModules: ['@aws-sdk/*'], minify: true },
+    });
+    tenantTable.grantReadData(deleteSweeperFn);
+    deleteSweeperFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['events:PutEvents'],
+      resources: [`arn:aws:events:${this.region}:${this.account}:event-bus/default`],
+    }));
+
+    new events.Rule(this, 'TenantDeactivateRequestedRule', {
+      ruleName: 'auth0-tenant-deactivate-requested',
+      description: 'Triggers Auth0 Teams tenant deletion when deactivation is requested',
+      eventPattern: {
+        source: ['auth0.provisioner'],
+        detailType: ['tenant.deactivate_requested'],
+      },
+      targets: [new targets.LambdaFunction(deleteWorkerFn, { retryAttempts: 2 })],
+    });
+
+    new events.Rule(this, 'TenantDeleteRetryRule', {
+      ruleName: 'auth0-tenant-delete-retry-sweeper',
+      description: 'Retries pending Auth0 tenant deletions (Teams API rate limits)',
+      schedule: events.Schedule.rate(cdk.Duration.hours(1)),
+      targets: [new targets.LambdaFunction(deleteSweeperFn)],
+    });
+
     // Configure Lambda — runs after tenant creation to replicate the d_tenant
     // Terraform config (Actions, connection, log stream, prompt, portal) via
     // direct Management API calls, triggered by the tenant.provisioned event.
@@ -499,6 +593,13 @@ export class ApiStack extends cdk.Stack {
       path: '/tenants/{tenantId}/status',
       methods: [apigatewayv2.HttpMethod.GET],
       integration: new integrations.HttpLambdaIntegration('TenantStatusIntegration', statusFn),
+      authorizer: lambdaAuthorizer,
+    });
+
+    httpApi.addRoutes({
+      path: '/tenants/{tenantId}/deactivate',
+      methods: [apigatewayv2.HttpMethod.POST],
+      integration: new integrations.HttpLambdaIntegration('TenantDeactivateIntegration', deactivateFn),
       authorizer: lambdaAuthorizer,
     });
 
