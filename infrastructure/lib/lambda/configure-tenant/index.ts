@@ -171,6 +171,7 @@ interface EventBridgeDetail {
   // Additional agents can be registered later via MCP tools.
   agent?:      string;
   custom_domain_hostname?: string;
+  custom_domain_skipped?: boolean;
 }
 
 // Cached across warm invocations — this tenant's secret never changes mid-flight
@@ -1097,7 +1098,7 @@ async function ensureCustomDomain(
 async function storeCustomDomainInfo(
   tenantId: string, info?: CustomDomainInfo, error?: string,
 ) {
-  const names: Record<string, string> = {
+  const attrNames: Record<string, string> = {
     '#customDomain': 'custom_domain',
     '#customDomainAppUrl': 'custom_domain_app_url',
     '#customDomainRpId': 'custom_domain_rp_id',
@@ -1110,15 +1111,17 @@ async function storeCustomDomainInfo(
     '#customDomainMethods': 'custom_domain_verification_methods',
     '#customDomainError': 'custom_domain_error',
   };
+  const names: Record<string, string> = {};
   const values: Record<string, { S: string }> = {};
   const setParts: string[] = [];
   const removeParts: string[] = [];
+  const useName = (k: string) => { names[k] = attrNames[k]; };
 
   if (info) {
-    values[':customDomain'] = { S: info.custom_domain };
-    values[':customDomainAppUrl'] = { S: `https://${info.custom_domain}` };
-    values[':customDomainRpId'] = { S: info.relying_party_identifier };
-    values[':customDomainApex'] = { S: info.apex_domain };
+    useName('#customDomain'); values[':customDomain'] = { S: info.custom_domain };
+    useName('#customDomainAppUrl'); values[':customDomainAppUrl'] = { S: `https://${info.custom_domain}` };
+    useName('#customDomainRpId'); values[':customDomainRpId'] = { S: info.relying_party_identifier };
+    useName('#customDomainApex'); values[':customDomainApex'] = { S: info.apex_domain };
     setParts.push(
       '#customDomain = :customDomain',
       '#customDomainAppUrl = :customDomainAppUrl',
@@ -1134,6 +1137,7 @@ async function storeCustomDomainInfo(
       [':customDomainMethods', '#customDomainMethods', JSON.stringify(info.verification_methods || [])],
     ];
     for (const [valueKey, nameKey, value] of optional) {
+      useName(nameKey);
       if (value) {
         values[valueKey] = { S: value };
         setParts.push(`${nameKey} = ${valueKey}`);
@@ -1141,8 +1145,10 @@ async function storeCustomDomainInfo(
         removeParts.push(nameKey);
       }
     }
+    useName('#customDomainError');
     removeParts.push('#customDomainError');
   } else {
+    useName('#customDomainError');
     setParts.push('#customDomainError = :customDomainError');
     values[':customDomainError'] = { S: error || 'Custom domain setup failed' };
   }
@@ -1282,6 +1288,7 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     enable_idv: enableIdv = false,
     agent: agentSlug,
     custom_domain_hostname: requestedCustomDomainHostname,
+    custom_domain_skipped: customDomainSkipped = false,
   } = event.detail;
   console.log(`Configuring tenant ${tenantId} (${domain}) agent=${agentSlug ?? 'claude(default)'} idv=${enableIdv}`);
 
@@ -1310,9 +1317,11 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
     }
 
     const requestedHostname = normalizeHostname(requestedCustomDomainHostname) || undefined;
-    const apexDomain = requestedHostname
-      ? deriveApexFromHostname(requestedHostname)
-      : deriveApexDomain(mc.created_by_email);
+    const apexDomain = customDomainSkipped
+      ? undefined
+      : requestedHostname
+        ? deriveApexFromHostname(requestedHostname)
+        : deriveApexDomain(mc.created_by_email);
     if (apexDomain) {
       try {
         const customDomainInfo = await withRetry(() => ensureCustomDomain(mc.domain, accessToken, apexDomain, requestedHostname));
@@ -1326,12 +1335,12 @@ export const handler = async (event: { detail: EventBridgeDetail }) => {
         customDomainWarning = `Custom domain setup failed: ${msg}`;
         await storeCustomDomainInfo(tenantId, undefined, msg);
       }
-    } else {
+    } else if (!customDomainSkipped) {
       customDomainWarning = 'Custom domain skipped: owner email does not contain a usable business apex domain';
       await storeCustomDomainInfo(tenantId, undefined, customDomainWarning);
     }
 
-    // ── Group 2: IVR / Persona identity-verification actions ─────────────
+    // ── Group 2: IDV / Persona identity-verification actions ─────────────
     // Only provisioned when the customer explicitly opted in to IDV (enable_idv=true).
     // Each verification incurs a per-verification fee per the rate card in the MSA.
     if (enableIdv) {

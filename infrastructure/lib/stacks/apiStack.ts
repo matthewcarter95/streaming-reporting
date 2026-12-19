@@ -326,6 +326,27 @@ export class ApiStack extends cdk.Stack {
     });
     tenantTable.grantReadData(statusFn);
 
+    const optionsFn = new NodejsFunction(this, 'TenantOptionsFunction', {
+      functionName: 'auth0-tenant-options',
+      entry: path.join(__dirname, '../lambda/update-tenant-options/index.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      timeout: cdk.Duration.seconds(15),
+      memorySize: 256,
+      logGroup: new logs.LogGroup(this, 'TenantOptionsLogGroup', {
+        logGroupName: '/aws/lambda/auth0-tenant-options',
+        retention: logs.RetentionDays.ONE_WEEK,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
+      environment: { TENANT_TABLE: tenantTable.tableName },
+      bundling: { externalModules: ['@aws-sdk/*'], minify: true },
+    });
+    tenantTable.grantReadWriteData(optionsFn);
+    optionsFn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['events:PutEvents'],
+      resources: [`arn:aws:events:${this.region}:${this.account}:event-bus/default`],
+    }));
+
     // Deactivate tenant (removes mapping; queues Auth0 Teams deletion)
     const deactivateFn = new NodejsFunction(this, 'TenantDeactivateFunction', {
       functionName: 'auth0-tenant-deactivate',
@@ -616,6 +637,13 @@ export class ApiStack extends cdk.Stack {
       path: '/tenants/{tenantId}/deactivate',
       methods: [apigatewayv2.HttpMethod.POST],
       integration: new integrations.HttpLambdaIntegration('TenantDeactivateIntegration', deactivateFn),
+      authorizer: lambdaAuthorizer,
+    });
+
+    httpApi.addRoutes({
+      path: '/tenants/{tenantId}/options',
+      methods: [apigatewayv2.HttpMethod.POST],
+      integration: new integrations.HttpLambdaIntegration('TenantOptionsIntegration', optionsFn),
       authorizer: lambdaAuthorizer,
     });
 

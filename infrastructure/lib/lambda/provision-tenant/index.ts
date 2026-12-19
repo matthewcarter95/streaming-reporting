@@ -360,6 +360,7 @@ async function writeProvisioningStatus(
   createdBySub: string, createdByEmail: string, createdByPhone: string | undefined,
   region: string, type: string,
   billing?: { metronomeCustomerId?: string; stripeCustomerId?: string },
+  agent?: string, enableIdv?: boolean, customDomainHostname?: string,
 ) {
   await dynamoClient.send(new PutItemCommand({
     TableName: TENANT_TABLE,
@@ -376,6 +377,10 @@ async function writeProvisioningStatus(
       created_by_sub:   { S: createdBySub },
       created_by_email: { S: createdByEmail },
       ...(createdByPhone ? { created_by_phone: { S: createdByPhone } } : {}),
+      ...(agent ? { agent: { S: agent } } : {}),
+      enable_idv:       { BOOL: !!enableIdv },
+      custom_domain_skipped: { BOOL: !customDomainHostname },
+      ...(customDomainHostname ? { custom_domain_hostname: { S: customDomainHostname } } : {}),
       created_at:       { S: new Date().toISOString() },
     },
   }));
@@ -401,7 +406,7 @@ async function publishTenantProvisioned(tenantId: string, domain: string, region
     Entries: [{
       Source:       'auth0.provisioner',
       DetailType:   'tenant.provisioned',
-      Detail:       JSON.stringify({ tenant_id: tenantId, domain, region, type, agent, enable_idv: !!enableIdv, custom_domain_hostname: customDomainHostname }),
+      Detail:       JSON.stringify({ tenant_id: tenantId, domain, region, type, agent, enable_idv: !!enableIdv, custom_domain_hostname: customDomainHostname, custom_domain_skipped: !customDomainHostname }),
       EventBusName: 'default',
     }],
   }));
@@ -569,7 +574,7 @@ export const handler = async (event: LambdaEvent) => {
     // 6. Write provisioning status to DynamoDB
     await writeProvisioningStatus(
       tenant.tenant_id, tenant.tenant_name, tenant.domain, effectiveSub, effectiveEmail, phone, region, type,
-      dvlyCustomer,
+      dvlyCustomer, req.agent, req.enable_idv, req.custom_domain_hostname,
     );
 
     // 6b. Record ownership so the owner can query status and use MCP tools
